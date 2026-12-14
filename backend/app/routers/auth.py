@@ -4,6 +4,8 @@ import hashlib
 import threading
 import time
 
+import anyio
+from anyio.lowlevel import RunVar
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlmodel import Session
 
@@ -103,11 +105,35 @@ def to_member_out(m: Member, viewer: int | None = None) -> MemberOut:
     )
 
 
+#: 同时最多几个登录在跑 bcrypt。换着名字刷登录时每次都要真跑一遍（查无此人也跑 dummy hash 防枚举），
+#: 节流按「机器+名字」记、换名字就是新的一路，挡不住；不限的话会把 anyio 默认的 40 个线程全占住，
+#: 已登录的人看账单也得排队。限住之后被刷时只有登录本身变慢。
+#: 是资源上限不是判定规则，不进 settings_spec
+LOGIN_CONCURRENCY = 2
+#: **每个事件循环各一个**（anyio 自己的默认线程池限额也是这么放的）。线上只有一个循环；
+#: 测试的 TestClient 每个请求开一个新循环，跨循环共用一个 limiter 时，在别的循环里排队的那个
+#: 永远等不到唤醒 —— 实测并发登录用例直接挂死
+_login_limiter: RunVar[anyio.CapacityLimiter] = RunVar("login_limiter")
+
+
+def _limiter() -> anyio.CapacityLimiter:
+    try:
+        return _login_limiter.get()
+    except LookupError:
+        limiter = anyio.CapacityLimiter(LOGIN_CONCURRENCY)
+        _login_limiter.set(limiter)
+        return limiter
+
+
 @router.post("/login", response_model=LoginOut)
-def login(body: LoginIn, request: Request, session: Session = Depends(get_session)) -> LoginOut:
+async def login(body: LoginIn, request: Request, session: Session = Depends(get_session)) -> LoginOut:
     key = (request.client.host if request.client else "?", body.name.strip().lower())
-    claim_try(key)
-    member = authenticate(session, body.name, body.password)
+    claim_try(key)   # 只拿一下 threading.Lock，不阻塞事件循环
+    # 查库和 bcrypt 都在线程里跑（engine 是 check_same_thread=False；session 在几个线程间先后用，从不并发）。
+    # **不能**改成同步 def 再拿信号量包 bcrypt：排队的请求照样各占着线程池的一个线程，等于没修
+    member = await anyio.to_thread.run_sync(
+        authenticate, session, body.name, body.password, limiter=_limiter()
+    )
     if member is None:
         # 同样不配码：登录页是按 e.status === 401 显示「用户名或密码不对」的
         # （别的状态码要原样说出来 —— 断网时说成密码错会让人一遍遍改密码）

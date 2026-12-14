@@ -203,3 +203,104 @@ def test_confirm_amount_rejects_bool(client: TestClient, auth, members) -> None:
 def test_tilde_user_backup_path_is_400_not_500(client: TestClient, auth) -> None:
     r = client.put("/api/settings/backup_path", json={"value": "~nosuchuser_zz/backups"}, headers=auth)
     assert r.status_code == 400
+
+
+def test_a_login_flood_with_random_names_does_not_starve_everyone_else(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """换着登录名刷 /api/auth/login：节流按「机器+名字」记，换名字每次都是新的一路，
+    每次都真跑一遍 bcrypt（查无此人也跑 dummy hash）。原来登录是同步路由，和所有同步路由
+    共用 40 个线程，被刷时已登录的人看账单也要排几秒的队。
+
+    现在同时最多 LOGIN_CONCURRENCY 个登录在验密码，别的请求不受影响
+    """
+    import asyncio
+    import datetime as dt
+    import threading
+    import time
+    import uuid
+
+    import httpx
+    from sqlmodel import Session, SQLModel, create_engine
+
+    from app import auth as auth_mod
+    from app.db import get_session
+    from app.main import app
+    from app.models import Member
+    from app.routers.auth import LOGIN_CONCURRENCY
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'flood.db'}", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as s:
+        a = Member(name="a", display_name="A", joined_on=dt.date(2026, 1, 1),
+                   password_hash=auth_mod.hash_password("pw123456"))
+        s.add(a)
+        s.commit()
+        s.refresh(a)
+        token = auth_mod.make_token(a)
+
+    def per_request():  # noqa: ANN202
+        with Session(engine) as s:
+            yield s
+
+    lock = threading.Lock()
+    seen = {"now": 0, "max": 0}
+
+    def slow_verify(_pw: str, _hash: str) -> bool:
+        with lock:
+            seen["now"] += 1
+            seen["max"] = max(seen["max"], seen["now"])
+        time.sleep(0.2)
+        with lock:
+            seen["now"] -= 1
+        return False
+
+    monkeypatch.setattr(auth_mod, "verify_password", slow_verify)
+
+    async def flood():  # noqa: ANN202
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            logins = [
+                asyncio.create_task(c.post("/api/auth/login",
+                                           json={"name": uuid.uuid4().hex[:12], "password": "wrong"}))
+                for _ in range(20)
+            ]
+            await asyncio.sleep(0.05)
+            t0 = time.monotonic()
+            me = await c.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+            took = time.monotonic() - t0
+            codes = [r.status_code for r in await asyncio.gather(*logins)]
+        return codes, me.status_code, took
+
+    app.dependency_overrides[get_session] = per_request
+    try:
+        codes, me_code, took = asyncio.run(flood())
+    finally:
+        app.dependency_overrides.pop(get_session, None)
+        engine.dispose()
+    assert codes == [401] * 20
+    assert seen["max"] <= LOGIN_CONCURRENCY, seen
+    assert me_code == 200 and took < 1.0, took
+
+
+def test_uploads_only_get_the_big_body_limit_with_a_valid_token(client: TestClient, auth, members) -> None:
+    """头像、图标两条上传路径放宽到 16MB，原来不看有没有登录：FastAPI 先把整个体收完
+    （超 1MB 的落临时文件）才轮到鉴权回 401。现在没带、或带了伪造 token 的一律按 1MB 卡"""
+    big = {"file": ("a.png", b"x" * (2 * 1024 * 1024), "image/png")}
+    for url in (f"/api/members/{members[0].id}/avatar", "/api/appearance/icon"):
+        for headers in ({}, {"Authorization": "Bearer garbage"}):
+            r = client.post(url, files=big, headers=headers)
+            assert r.status_code == 413, (url, headers, r.status_code)
+            assert r.json()["code"] == "payload_too_large"
+    # 登录了的照样能走到自己那道闸，拿到带上限的那句话
+    r = client.post(f"/api/members/{members[0].id}/avatar", files=big, headers=auth)
+    assert r.status_code == 413 and r.json()["code"] == "avatar_too_big"
+
+
+def test_create_member_does_not_reveal_names_without_password(client: TestClient, auth, members) -> None:
+    """不带合格密码先 400：原来查重排在前面，按 409 / 400 就能把别人的登录名试出来，不建人也不留痕。
+    猜中的名字带合格密码照样 409 —— 唯一性本身挡不住，但猜错的那些会真建出人、写进审计"""
+    taken = members[1].name
+    r = client.post("/api/members", json={"name": taken}, headers=auth)
+    assert r.status_code == 400 and r.json()["code"] == "member_needs_password"
+    r = client.post("/api/members", json={"name": taken, "password": "12"}, headers=auth)
+    assert r.status_code == 400 and r.json()["code"] == "password_too_short"
+    r = client.post("/api/members", json={"name": taken, "password": "pw123456"}, headers=auth)
+    assert r.status_code == 409 and r.json()["code"] == "name_taken"

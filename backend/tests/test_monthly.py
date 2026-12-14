@@ -758,6 +758,29 @@ def test_carry_refuses_to_pay_rent_with_a_roommate_who_moved_out(session: Sessio
     assert [f["reason"] for f in out["failed"]] == ["payer_left"], out
 
 
+def test_carry_skips_a_departed_category_payer_for_last_periods_payer(session: Session, members) -> None:
+    """分类的默认垫付人搬走了：跳过他，退到上期那一笔的垫付人（§B-13，和前端 payerOf 一致）。
+    原来照用搬走的那位，每期都拦成 payer_left，面板上「谁付的」却显示的是上期那位"""
+    a, b, c_ = members
+    cat = Category(name="房租", monthly=True, same_as_last=True, default_payer_id=c_.id)
+    session.add(cat)
+    session.commit()
+    session.refresh(cat)
+    c_.left_on = SEP - dt.timedelta(days=40)
+    session.add(c_)
+    session.commit()
+    create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP,
+                 amount=120_000, payer_id=a.id, category_id=cat.id)
+    cut_statement(session, actor_id=a.id, label="上一期", on=SEP)
+
+    row = rows_by_name(session)["房租"]
+    assert row["carry_blocked"] is None and row["carry_payer_id"] == a.id, row
+    out = carry_same_as_last(session, actor_id=a.id)
+    assert out["failed"] == [] and len(out["created"]) == 1, out
+    entry = next(e for e in unbilled(session) if e.category_id == cat.id)
+    assert entry.payer_id == a.id
+
+
 def test_carry_follows_the_remainder_setting_of_today(session: Session, members) -> None:
     """「余数归谁」是全局设置，不是那一笔自己的安排：上期那笔存着当时的 payer，
     设置改成 order 之后照上期记的新账得按 order 分，不能一期一期沿用旧的"""

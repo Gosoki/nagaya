@@ -289,9 +289,11 @@ def _carry_plan(
         #     改的是那一笔、不是分类。于是「Go 多担 5,000」下一期被悄悄打回均分，
         #     以后每期都是；
         #   * 垫付人：分类和全局都没设时，谁触发了 carry，房租就记成谁垫的。
-        # 分类上明写了默认垫付人的仍然优先 —— 那是面板上「谁付的」显式定下的常驻值
+        # 分类上明写了默认垫付人的仍然优先（他今天还住在这儿的话）—— 那是面板上「谁付的」显式定下的常驻值
         # （改它会同时写分类和那一笔）。SPEC F1：分摊规则默认＝该分类上次用的规则
-        payer = c.default_payer_id or prev.payer_id
+        # 分类上定的默认垫付人已经搬走：跳过他，退到上期那一笔的垫付人（§B-13，和前端 payerOf 同一口径）。
+        # 上期那人也搬走了的话，下面 _stale_for_today 照旧报 payer_left
+        payer = c.default_payer_id if c.default_payer_id in active else prev.payer_id
         rule = prev.split_rule_json or c.default_rule_json
         stale = _stale_for_today(rule, payer, active)
         if stale is not None:

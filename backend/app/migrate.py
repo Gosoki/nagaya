@@ -34,6 +34,7 @@ from sqlalchemy.pool import NullPool
 from sqlmodel import SQLModel
 
 from app import models  # noqa: F401 —— 导入即注册全部表，核对要读 metadata
+from app.models import JST
 
 BASE = Path(__file__).resolve().parents[1]
 
@@ -168,7 +169,9 @@ def _snapshot(conn, path: Path, current: str) -> str:  # noqa: ANN001
     last = max(path.parent.glob(f"before-migrate-{current}-*.db"), key=lambda p: p.stat().st_mtime, default=None)
     if last is not None and last.stat().st_mtime > changed and last.stat().st_size:
         return str(last)
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    # 名字里的时间按 JST，和日常备份（services/backup.py）同一个钟：Docker 默认 UTC，
+    # 照名字挑升级前快照时差 9 小时容易挑错。复用判断照旧看 mtime
+    stamp = dt.datetime.now(JST).strftime("%Y%m%d-%H%M%S")
     shot = path.parent / f"before-migrate-{current}-{stamp}.db"
     part = shot.with_name(shot.name + ".part")
     part.unlink(missing_ok=True)

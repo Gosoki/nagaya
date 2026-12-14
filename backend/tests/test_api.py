@@ -7,6 +7,8 @@ import io
 from fastapi.testclient import TestClient
 
 from app.auth import hash_password
+from app.models import Category
+from app.services import settings as settings_svc
 
 SEP = "2026-09-10"
 
@@ -214,6 +216,50 @@ def test_anyone_can_switch_someone_to_away(client, auth, members) -> None:
     assert client.patch(f"/api/members/{c.id}", json={"away": None}, headers=auth).status_code == 400
     r = client.patch(f"/api/members/{c.id}", json={"away": False}, headers=auth)
     assert r.json()["away"] is False
+
+
+def _away_food(session, members) -> Category:
+    """伙食带默认规则 2:1:1、a +300 / c −300，设成离家那一类；c 离家"""
+    a, b, c = members
+    food = Category(name="伙食", monthly=False, default_rule_json={
+        "mode": "ratio", "weights": {str(a.id): 2, str(b.id): 1, str(c.id): 1},
+        "adjustments": {str(a.id): 300, str(c.id): -300},
+    })
+    session.add(food)
+    session.commit()
+    session.refresh(food)
+    settings_svc.set_(session, "away_category_id", food.id)
+    c.away = True
+    session.add(c)
+    session.commit()
+    return food
+
+
+def test_posting_food_without_rule_leaves_the_away_member_out(client, auth, session, members) -> None:
+    """接口那条主路径：分类默认规则先展开、再剔离家的人 —— c 份额 0、调整额一起去掉，a、b 按 2:1"""
+    a, b, c = members
+    food = _away_food(session, members)
+    r = client.post("/api/entries", headers=auth, json={
+        "kind": "expense", "date": SEP, "amount_jpy": 3_000, "payer_id": a.id, "category_id": food.id,
+    })
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["shares"] == {str(a.id): 2_100, str(b.id): 900, str(c.id): 0}
+    assert body["split_rule_json"]["weights"][str(c.id)] == 0
+    assert str(c.id) not in body["split_rule_json"].get("adjustments", {})
+
+
+def test_income_on_the_away_category_still_counts_the_away_member(client, auth, session, members) -> None:
+    """离家只管支出：伙食的退款/返现照分类默认分，离家的人照样分到"""
+    a, b, c = members
+    food = _away_food(session, members)
+    r = client.post("/api/entries", headers=auth, json={
+        "kind": "income", "date": SEP, "amount_jpy": -3_000, "payer_id": a.id, "category_id": food.id,
+    })
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["shares"] == {str(a.id): -1_200, str(b.id): -750, str(c.id): -1_050}
+    assert body["split_rule_json"]["weights"][str(c.id)] == 1
 
 
 def test_login_name_and_password_are_self_only(client, auth, members) -> None:

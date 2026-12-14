@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import create_engine, inspect
@@ -154,3 +155,105 @@ def test_a_failed_upgrade_leaves_nothing_half_built(tmp_path: Path, monkeypatch)
     assert "half_built" not in inspect(engine).get_table_names()
     engine.dispose()
 
+
+
+def _at_baseline(db: Path) -> None:
+    """建一个停在基线 0001 的库（之后的迁移一个都没跑）"""
+    engine = migrate._engine(db)
+    try:
+        with engine.connect() as conn, conn.begin():
+            command.upgrade(migrate._config(conn), "0001")
+    finally:
+        engine.dispose()
+
+
+#: 基线 0001 的表结构已经冻结，这些 SQL 永远对得上。每张表都有行，被多表外键引用的 member 尤其要有
+_BASELINE_ROWS = """
+insert into member (id, name, display_name, color, display_order, joined_on, left_on, password_hash,
+                    lang, avatar, avatar_version, created_at) values
+  (3, 'a', 'A', '#5c6bc0', 0, '2026-01-01', null, 'h-a', 'zh', x'0102', 2, '2026-01-01 00:00:00'),
+  (7, 'b', 'B', '#26a69a', 1, '2026-01-01', '2026-08-31', 'h-b', 'ja', null, 0, '2026-01-02 00:00:00');
+insert into setting (key, value_json, updated_at) values ('remainder_to', '"order"', '2026-01-01 00:00:00');
+insert into app_icon (id, png, updated_at) values (1, x'89504e47', '2026-01-01 00:00:00');
+insert into audit_log (id, at, member_id, action, target_table, target_id, before_json, after_json) values
+  (1, '2026-01-03 00:00:00', 7, 'create', 'entry', 9, null, '{"amount_jpy": 1000}');
+insert into category (id, name, icon, color, default_rule_json, monthly, display_order, archived,
+                      default_payer_id, same_as_last, note) values
+  (5, '房租', 'home', '#5c6bc0', '{"mode": "ratio", "equal_weight": 1}', 1, 0, 0, 7, 1, '隔月收');
+insert into member_pref (member_id, key, value, updated_at) values (3, 'scheme', 'dark', '2026-01-01 00:00:00');
+insert into memo (id, title, body, display_order, created_at, updated_at, created_by) values
+  (2, '备忘', '正文', 0, '2026-01-01 00:00:00', '2026-01-01 00:00:00', 3);
+insert into statement (id, label, cut_at, covers_from, covers_to, cut_by, snapshot_json) values
+  (4, '一月', '2026-02-01 00:00:00', '2026-01-01', '2026-01-31', 3, '{"x": 1}');
+insert into entry (id, kind, date, title, amount_jpy, category_id, payer_id, to_member_id, statement_id,
+                   split_rule_json, note, created_by, created_at, updated_at, version, deleted_at) values
+  (9, 'expense', '2026-01-10', '房租', 1001, 5, 7, null, 4, '{"mode": "ratio", "equal_weight": 1}',
+   '', 3, '2026-01-10 00:00:00', '2026-01-10 00:00:00', 2, null),
+  (10, 'settlement', '2026-01-20', '', 500, null, 3, 7, null, null, '', 7,
+   '2026-01-20 00:00:00', '2026-01-20 00:00:00', 1, '2026-01-21 00:00:00');
+insert into entry_share (id, entry_id, member_id, amount_jpy) values (11, 9, 3, 501), (12, 9, 7, 500);
+insert into request_key (key, entry_id, created_at) values ('k-0123456789', 9, '2026-01-10 00:00:00');
+"""
+
+
+def _rows(con: sqlite3.Connection, table: str, cols: list[str] | None = None) -> tuple[list[str], list]:
+    cur = con.execute(f"select {', '.join(cols) if cols else '*'} from {table}")
+    names = [d[0] for d in cur.description]
+    return names, sorted(cur.fetchall(), key=repr)
+
+
+def test_upgrading_a_ledger_with_data_keeps_every_row(tmp_path: Path) -> None:
+    """停在基线 0001、库里有账，再升到最新：每张表的每一行、每个老列的值原样不变。
+
+    batch_alter_table 会整表重建（member 被七张表外键引用），改名会被 autogenerate 认成删加 ——
+    行还在、外键也对得上、列也不缺，只是某一列的值没了：开机那几道核对都看不出来，只有这条能抓到。
+    以后的迁移要改名或搬数据，往 _BASELINE_ROWS 和这里补上对应的行和断言
+    """
+    db = tmp_path / "old.db"
+    _at_baseline(db)
+    con = sqlite3.connect(db)
+    con.executescript(_BASELINE_ROWS)
+    con.commit()
+    tables = [r[0] for r in con.execute(
+        "select name from sqlite_master where type='table' and name != 'alembic_version'")]
+    before = {t: _rows(con, t) for t in tables}
+    con.close()
+    assert all(rows for _, rows in before.values()), "每张表都得有行，否则那张表没测到"
+
+    migrate.upgrade(db, snapshot=False)   # 里面已在事务里跑 foreign_key_check，对不上就抛
+
+    assert _version(db) == migrate.head()
+    con = sqlite3.connect(db)
+    try:
+        for t, (cols, rows) in before.items():
+            # 只比 0001 就有的列：后面的迁移新加的列不进比较，加列不会让它误红
+            assert _rows(con, t, cols)[1] == rows, f"{t} 升级后数据变了"
+        assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert con.execute("select id, away from member order by id").fetchall() == [(3, 0), (7, 0)], \
+            "0002 新列取 server_default"
+    finally:
+        con.close()
+
+
+def test_the_pre_upgrade_snapshot_is_named_in_jst(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    """快照名里的时间按 JST，和日常备份同一个钟。原来取服务器本地时区：Docker 默认 UTC，
+    名字和备份差 9 小时，照名字挑升级前快照回退时容易挑错"""
+    import datetime as dt
+    import re
+    import time
+
+    from app.models import JST
+
+    db = tmp_path / "old.db"
+    _at_baseline(db)
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    try:
+        shot = migrate.upgrade(db)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    m = re.search(r"before-migrate-0001-(\d{8}-\d{6})\.db$", shot or "")
+    assert m, shot
+    named = dt.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S").replace(tzinfo=JST)
+    assert abs((dt.datetime.now(JST) - named).total_seconds()) < 60, named

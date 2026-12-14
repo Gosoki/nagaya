@@ -19,6 +19,9 @@ SETTINGS_SPEC: dict[str, dict[str, Any]] = {
         "type": "str",
         "default": "",
         "hidden": True,
+        # max_len / max_items：只防滥用（每次改的前后值整段进审计，app_name 还进未登录也能拿的首页），
+        # 界面上的输入框本来就更短
+        "max_len": 64,
         "note_zh": "这屋的 App 叫什么。加到手机主屏之后显示的就是它；留空用默认名。",
         "note_ja": "このアプリの名前。ホーム画面に追加したときに表示されます。空なら既定名。",
     },
@@ -190,6 +193,8 @@ SETTINGS_SPEC: dict[str, dict[str, Any]] = {
     "settlement_methods": {
         "type": "string_list",
         "default": ["现金"],
+        "max_items": 20,
+        "max_len": 32,
         # **还没有任何代码读它。** 记转账那一屏没有「用什么方式转的」这个字段，
         # 所以这一项现在只是个占位。摆在面板上而不说明白，等于让人以为设了就有用
         "note_zh": "结算方式候选。**还没接上**：记转账时还不能选方式，改这里暂时不影响任何事。",
@@ -198,6 +203,7 @@ SETTINGS_SPEC: dict[str, dict[str, Any]] = {
     "backup_path": {
         "type": "str",
         "default": "./backups",
+        "max_len": 1024,
         # 相对路径按 backend/ 算。指到 iCloud / 外接盘那种**离开这台机器**的目录更保险：
         # 放在本机只防得住「手滑删了」和「库坏了」，防不住盘坏了
         "note_zh": "备份目录。相对路径从 backend/ 算起。每份都是一个**能单独打开**的完整库文件，"

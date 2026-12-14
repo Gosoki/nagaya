@@ -10,6 +10,9 @@ import ctypes
 import gc
 import logging
 
+import jwt
+
+from app.auth import ALGORITHM, SECRET
 from app.db import engine
 from app.errors import AppError, error_response
 
@@ -93,9 +96,24 @@ class IdleRelease:
 #: 请求体上限。原来没有：未登录的请求就能 POST 一个几个 G 的体，
 #: 在鉴权之前就被整个读进内存/临时文件，把进程或磁盘撑满。
 #: 头像和 App 图标各有自己带文案的闸（members.MAX_AVATAR_BYTES 1MB、appearance.MAX_ICON_BYTES 2MB），
-#: 这里给这两条路留到 16MB，让超了自己那道闸的图还能走到那儿、拿到带上限的那句话
+#: 这里给这两条路留到 16MB，让超了自己那道闸的图还能走到那儿、拿到带上限的那句话。
+#: **只给带有效签名 token 的放宽**：上传接口要先收完整个体才轮到鉴权，不卡的话未登录也能
+#: 每次塞 16MB 进临时文件。pw 标签（改过密码的旧 token）仍由 current_member 验，过期/伪造的按 1MB 卡
 MAX_BODY = 1024 * 1024
 MAX_UPLOAD_BODY = 16 * 1024 * 1024
+
+
+def _has_valid_token(scope) -> bool:  # noqa: ANN001
+    """Authorization 里是不是一张签名对、没过期的 token。只验签名和时间（纯 HMAC，不查库）——
+    只看有没有 Bearer 头的话，随手写个 `Bearer x` 就绕过去了"""
+    for k, v in scope.get("headers", []):
+        if k == b"authorization" and v[:7].lower() == b"bearer ":
+            try:
+                jwt.decode(v[7:].decode("latin-1"), SECRET, algorithms=[ALGORITHM])
+                return True
+            except jwt.InvalidTokenError:
+                return False
+    return False
 
 
 class _TooLarge(Exception):
@@ -114,7 +132,8 @@ class BodyLimit:
             await self.inner(scope, receive, send)
             return
         path = scope.get("path", "")
-        limit = MAX_UPLOAD_BODY if path.startswith("/api/appearance/icon") or path.endswith("/avatar") else MAX_BODY
+        upload = path.startswith("/api/appearance/icon") or path.endswith("/avatar")
+        limit = MAX_UPLOAD_BODY if upload and _has_valid_token(scope) else MAX_BODY
         for k, v in scope.get("headers", []):
             if k == b"content-length" and v.isdigit() and int(v) > limit:
                 await self._reject(scope, send)

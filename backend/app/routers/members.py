@@ -13,6 +13,7 @@ from app.errors import AppError, not_found, reject_nulls
 from app.images import open_image
 from app.models import Member, free_color
 from app.routers.auth import claim_try, forget, to_member_out
+from app.routers.categories import COLOR_RE
 from app.schemas import MemberIn, MemberOut
 from app.services import audit
 
@@ -40,15 +41,17 @@ def create_member(
     if not body.name:
         raise AppError("name_required", "login name required")
     _check_names(body.name, body.display_name)
-    if session.exec(select(Member).where(Member.name == body.name)).first():
-        raise AppError("name_taken", f"login name {body.name} taken", status=409, name=body.name)
-
+    _check_color(body.color)
     # 不给密码建出来的账号**永远登不进来**：密码只能自己改，而他登不进来就改不了，
-    # 别人替他改会被上面那条挡下 —— 谁也解不开。建的时候就要有
+    # 别人替他改会被上面那条挡下 —— 谁也解不开。建的时候就要有。
+    # **排在查重前面**：原来不带密码就能按 409 / 400 把别人的登录名一个个试出来，不建人也不留痕
+    # （登录名第五轮起只给本人看）。现在猜错的名字会真建出人、写进审计；猜中的仍只回 409
     if not body.password:
         raise AppError("member_needs_password", "a new member needs an initial password")
     if len(body.password) < MIN_PASSWORD_LEN:
         raise AppError("password_too_short", "password too short", min=MIN_PASSWORD_LEN)
+    if session.exec(select(Member).where(Member.name == body.name)).first():
+        raise AppError("name_taken", f"login name {body.name} taken", status=409, name=body.name)
     data = body.model_dump(exclude_none=True, exclude={"password"})
     data.setdefault("display_name", body.name)
     # 没挑颜色就发一个**还没人用的**。按人数取模的老做法会撞：
@@ -84,6 +87,16 @@ def _check_names(name: str | None, display_name: str | None) -> None:
             raise AppError("name_required", "name required")
         if len(value) > MAX_NAME:
             raise AppError("text_too_long", f"name longer than {MAX_NAME}", limit=MAX_NAME)
+
+
+def _check_color(color: str | None) -> None:
+    """成员颜色只许 #rrggbb（和分类同一条，见 categories.COLOR_RE）。None ＝ 这次没给。
+
+    原来什么都收：900KB 的字符串能存进去（之后每次拉成员列表都带着、每次改都整段进审计），
+    `url(https://…)` 会进头像的 background，每个人打开 App 都去请求外面的地址。界面上只能从色板挑
+    """
+    if color is not None and not COLOR_RE.match(color):
+        raise AppError("bad_color", "color must be #rrggbb", field="color")
 
 
 def _check_dates(joined: dt.date, left: dt.date | None) -> None:
@@ -146,6 +159,7 @@ def update_member(
     # left_on 不在里面 —— 它**必须**清得掉，否则填错一次那个人就永远是「已退出」
     reject_nulls(fields, ("name", "display_name", "color", "display_order", "joined_on", "lang", "away"))
     _check_names(fields.get("name"), fields.get("display_name"))
+    _check_color(fields.get("color"))
     if "name" in fields:
         clash = session.exec(select(Member).where(Member.name == fields["name"])).first()
         if clash is not None and clash.id != member_id:

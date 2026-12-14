@@ -130,6 +130,16 @@ def update_setting(
         except (RuleError, SplitError) as e:
             raise AppError("bad_rule", f"{key} rule unusable: {e}", key=key, why=e.code) from e
 
+    # 长度、条数上限（spec 里的 max_len / max_items）。原来只验类型：一个请求就能把近 1MB 的字符串
+    # 存进去，前后值还整段写进只增不删的审计
+    max_len, max_items = spec.get("max_len"), spec.get("max_items")
+    if max_items is not None and isinstance(value, list) and len(value) > max_items:
+        # 条数超限单独一个码：借 text_too_long 的话界面会说「字太多了」，照着删字解决不了
+        raise AppError("too_many_items", f"{key} has too many items", key=key, limit=max_items)
+    texts = value if isinstance(value, list) else [value] if isinstance(value, str) else []
+    if max_len is not None and any(len(v) > max_len for v in texts):
+        raise AppError("text_too_long", f"{key} too long", key=key, limit=max_len)
+
     # 留痕：余数归谁、兜底规则、默认垫付人这些一改，之后每一笔都换一种分法。
     # set_ 自己 commit，审计那一行跟着它一起进库
     audit.config(

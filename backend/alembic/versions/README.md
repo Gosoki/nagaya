@@ -20,7 +20,9 @@ rm /tmp/nagaya-gen.db*
 - 要**搬数据**的（拆一列成两列之类），在 `upgrade()` 里自己写 `op.execute(...)`。
 
 `tests/test_migrations.py` 会把「从空库一路升到最新」和模型逐表逐列比一遍：
-改了模型忘了写迁移，它就红。
+改了模型忘了写迁移，它就红。另有一条从 0001 带数据升到最新的用例
+（`test_upgrading_a_ledger_with_data_keeps_every_row`），逐表逐行比老列的值；
+迁移要改名或搬数据时，往那条用例里补上对应的行和断言。
 
 ## 开机时发生什么
 

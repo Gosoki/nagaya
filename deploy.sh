@@ -164,7 +164,8 @@ ask_import() {
     say "⚠ 没有这个文件：$src" >&2
   done
   # 恢复工具只认 nagaya-YYYYMMDD-HHMMSS.db 这种名字：按规矩起个名，放进备份目录
-  local name; name="nagaya-$(date +%Y%m%d-%H%M%S).db"
+  # 名字里的时间按 JST（备份那边按 JST 解析）。写成 POSIX 的 JST-9：宿主机没装 tzdata 也不会悄悄退回 UTC
+  local name; name="nagaya-$(TZ=JST-9 date +%Y%m%d-%H%M%S).db"
   mkdir -p "$BACKEND/backups"
   cp "$src" "$BACKEND/backups/$name"
   printf '%s' "$name"

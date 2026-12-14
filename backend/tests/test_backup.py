@@ -422,6 +422,25 @@ def test_restore_works_when_the_ledger_is_gone(tmp_path: Path) -> None:
     con.close()
 
 
+def test_the_replaced_ledger_is_named_in_jst_even_on_a_utc_host(tmp_path: Path) -> None:
+    """挪走的旧账本 replaced-* 按 JST 起名，和备份文件名同一个钟。
+    原来取服务器本地时区：Docker 默认 UTC，名字差 9 小时，出事那天照名字认容易认错"""
+    import re
+    import subprocess
+    import sys as _sys
+
+    data, _, _ = _seeded(tmp_path)
+    env = {**os.environ, "NAGAYA_DB": str(data / "nagaya.db"), "TZ": "UTC"}
+    done = subprocess.run([_sys.executable, "-m", "tools.restore", "--yes"],
+                          cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    [aside] = data.glob("replaced-*")
+    m = re.fullmatch(r"replaced-(\d{8}-\d{6})", aside.name)
+    assert m, aside.name
+    named = dt.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S").replace(tzinfo=JST)
+    assert abs((dt.datetime.now(JST) - named).total_seconds()) < 120, named
+
+
 def test_restoring_twice_keeps_both_copies_of_the_old_ledger(tmp_path: Path) -> None:
     """「现有的库挪走不删」这张安全网，在第二次恢复时**不许**被自己抹掉。
 

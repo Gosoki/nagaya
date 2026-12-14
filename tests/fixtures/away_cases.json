@@ -1,0 +1,96 @@
+{
+  "_readme": [
+    "离家模式 + 起步规则的唯一事实来源。后端 pytest（test_ledger.py，经 create_entry 那条真实链：分类默认 → 剔已不在参与人里的人 → 展开 → 剔离家）和前端 vitest（away.spec.ts，按 split(seedToRatio(awaySeed(...))) 那条预览链）跑的是同一份。",
+    "两边结果必须逐円一致：屏幕上的预览和没碰分摊就存下去的，是同一笔钱。改 away.ts 或 rules.skip_members 之前先加用例。",
+    "keys：参与人（按成员顺序）；away：其中离家的；seed：分类默认规则（null ＝ 没设，退回全局同权）；d 是故意点名、却不在参与人里的人。",
+    "remainder_to 是全局设置；seed 自带 remainder_to 的话以 seed 的为准。expect 是每人份额（整数円）。"
+  ],
+  "cases": [
+    {
+      "name": "没有起步规则，c 离家：a、b 均分",
+      "keys": ["a", "b", "c"], "away": ["c"], "seed": null,
+      "amount": 3000, "payer": "a", "remainder_to": "payer",
+      "expect": {"a": 1500, "b": 1500, "c": 0}
+    },
+    {
+      "name": "没有起步规则、除不尽：余数跟付款人 b",
+      "keys": ["a", "b", "c"], "away": ["c"], "seed": null,
+      "amount": 1001, "payer": "b", "remainder_to": "payer",
+      "expect": {"a": 500, "b": 501, "c": 0}
+    },
+    {
+      "name": "全局余数规则 order：付款人是离家的 c 也不给他，按成员顺序给 a",
+      "keys": ["a", "b", "c"], "away": ["c"], "seed": null,
+      "amount": 1001, "payer": "c", "remainder_to": "order",
+      "expect": {"a": 501, "b": 500, "c": 0}
+    },
+    {
+      "name": "2:1:1，c 离家：a、b 按 2:1",
+      "keys": ["a", "b", "c"], "away": ["c"],
+      "seed": {"mode": "ratio", "weights": {"a": 2, "b": 1, "c": 1}},
+      "amount": 3000, "payer": "a", "remainder_to": "payer",
+      "expect": {"a": 2000, "b": 1000, "c": 0}
+    },
+    {
+      "name": "2:1:1 带调整额：离家的 c 的调整额去掉，a 的 +300 留着",
+      "keys": ["a", "b", "c"], "away": ["c"],
+      "seed": {"mode": "ratio", "weights": {"a": 2, "b": 1, "c": 1}, "adjustments": {"a": 300, "c": -300}},
+      "amount": 3000, "payer": "a", "remainder_to": "payer",
+      "expect": {"a": 2100, "b": 900, "c": 0}
+    },
+    {
+      "name": "起步规则自带 remainder_to=order，压过全局的 payer；别人的调整额照算",
+      "keys": ["a", "b", "c"], "away": ["c"],
+      "seed": {"mode": "ratio", "weights": {"a": 1, "b": 1, "c": 1}, "adjustments": {"a": 500, "b": -200, "c": -300}, "remainder_to": "order"},
+      "amount": 3001, "payer": "b", "remainder_to": "payer",
+      "expect": {"a": 1851, "b": 1150, "c": 0}
+    },
+    {
+      "name": "剔完剩下的人权重全 0：原样返回，c 照担",
+      "keys": ["a", "b", "c"], "away": ["c"],
+      "seed": {"mode": "ratio", "weights": {"a": 0, "b": 0, "c": 1}},
+      "amount": 3000, "payer": "a", "remainder_to": "payer",
+      "expect": {"a": 0, "b": 0, "c": 3000}
+    },
+    {
+      "name": "全员离家：不替人定谁担，照常均分",
+      "keys": ["a", "b", "c"], "away": ["a", "b", "c"], "seed": null,
+      "amount": 3000, "payer": "a", "remainder_to": "payer",
+      "expect": {"a": 1000, "b": 1000, "c": 1000}
+    },
+    {
+      "name": "老数据里的定额规则：不动",
+      "keys": ["a", "b", "c"], "away": ["c"],
+      "seed": {"mode": "exact", "exact": {"a": 1000, "b": 1200, "c": 800}},
+      "amount": 3000, "payer": "a", "remainder_to": "payer",
+      "expect": {"a": 1000, "b": 1200, "c": 800}
+    },
+    {
+      "name": "起步规则点了已不在参与人里的 d：先剔 d（连调整额），再剔离家的 c",
+      "keys": ["a", "b", "c"], "away": ["c"],
+      "seed": {"mode": "ratio", "weights": {"a": 1, "b": 1, "c": 1, "d": 1}, "adjustments": {"a": 100, "d": 500}},
+      "amount": 2001, "payer": "a", "remainder_to": "payer",
+      "expect": {"a": 1051, "b": 950, "c": 0}
+    },
+    {
+      "name": "没人离家：照起步规则 2:1:1",
+      "keys": ["a", "b", "c"], "away": [],
+      "seed": {"mode": "ratio", "weights": {"a": 2, "b": 1, "c": 1}},
+      "amount": 1000, "payer": "a", "remainder_to": "payer",
+      "expect": {"a": 500, "b": 250, "c": 250}
+    },
+    {
+      "name": "两个人离家：只剩 a",
+      "keys": ["a", "b", "c"], "away": ["b", "c"], "seed": null,
+      "amount": 3000, "payer": "b", "remainder_to": "payer",
+      "expect": {"a": 3000, "b": 0, "c": 0}
+    },
+    {
+      "name": "规则里本来就是 0 的 c 不受影响，离家的 b 被剔",
+      "keys": ["a", "b", "c"], "away": ["b"],
+      "seed": {"mode": "ratio", "weights": {"a": 2, "b": 1, "c": 0}},
+      "amount": 3000, "payer": "a", "remainder_to": "payer",
+      "expect": {"a": 3000, "b": 0, "c": 0}
+    }
+  ]
+}

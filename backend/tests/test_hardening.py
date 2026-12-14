@@ -375,3 +375,81 @@ def test_clearing_a_not_null_column_is_refused_on_categories_and_memos(
     # 能清空的那两个照旧放行
     assert client.patch(f"/api/categories/{cid}", headers=auth,
                         json={"default_payer_id": None}).status_code == 200
+
+
+# ------------------------------------------- 配置类字段的长度 / 形状（N22、N23）
+
+
+def _audit_rows(session: Session) -> int:
+    from app.models import AuditLog
+
+    return len(session.exec(select(AuditLog)).all())
+
+
+def test_member_color_must_be_hex(client: TestClient, auth, session: Session, members) -> None:
+    """成员颜色原来什么都收：900KB 的串（之后每次拉成员列表都带着、每次改都整段进审计），
+    `url(https://…)` 进了头像的 background，每个人打开 App 都去请求外面的地址"""
+    before = _audit_rows(session)
+    for bad in ("url(https://x.example/m)", "#" + "a" * 64, "#12345"):
+        r = client.patch(f"/api/members/{members[1].id}", headers=auth, json={"color": bad})
+        assert r.status_code == 400 and r.json()["code"] == "bad_color", (bad, r.text)
+    r = client.post("/api/members", headers=auth,
+                    json={"name": "d", "password": "pw123456", "color": "url(https://x)"})
+    assert r.status_code == 400 and r.json()["code"] == "bad_color"
+    assert _audit_rows(session) == before, "被拒的请求不许留审计"
+    assert client.patch(f"/api/members/{members[1].id}", headers=auth,
+                        json={"color": "#5c6bc0"}).status_code == 200
+
+
+def test_category_icon_and_color_are_whitelisted(client: TestClient, auth, session: Session) -> None:
+    """`img:https://…` 会被 QIcon 渲染成 <img>，`url(…)` 进 style —— 都是往外发请求的口子"""
+    cid = client.post("/api/categories", headers=auth, json={"name": "停车"}).json()["id"]
+    before = _audit_rows(session)
+    r = client.patch(f"/api/categories/{cid}", headers=auth, json={"icon": "img:https://x.example/p.png"})
+    assert r.status_code == 400 and r.json()["code"] == "bad_icon"
+    r = client.patch(f"/api/categories/{cid}", headers=auth, json={"color": "url(https://x)"})
+    assert r.status_code == 400 and r.json()["code"] == "bad_color"
+    r = client.post("/api/categories", headers=auth, json={"name": "外链", "icon": "img:https://x/p.png"})
+    assert r.status_code == 400 and r.json()["code"] == "bad_icon"
+    r = client.post("/api/categories", headers=auth, json={"name": "外链色", "color": "url(https://x)"})
+    assert r.status_code == 400 and r.json()["code"] == "bad_color"
+    assert _audit_rows(session) == before
+    r = client.patch(f"/api/categories/{cid}", headers=auth,
+                     json={"icon": "local_fire_department", "color": "#ef5350"})
+    assert r.status_code == 200
+
+
+def test_text_settings_have_length_and_item_limits(client: TestClient, auth, session: Session) -> None:
+    """app_name / backup_path / settlement_methods 原来只验类型：近 1MB 的值照收，
+    前后值整段进只增不删的审计，app_name 还进了未登录也能拿的首页和 manifest"""
+    from app.settings_spec import SETTINGS_SPEC
+
+    put = lambda key, value: client.put(f"/api/settings/{key}", headers=auth, json={"value": value})  # noqa: E731
+    before = _audit_rows(session)
+    name_max = SETTINGS_SPEC["app_name"]["max_len"]
+    methods = SETTINGS_SPEC["settlement_methods"]
+    for key, value, code in (
+        ("app_name", "名" * (name_max + 1), "text_too_long"),
+        ("backup_path", "/tmp/" + "p" * SETTINGS_SPEC["backup_path"]["max_len"], "text_too_long"),
+        ("settlement_methods", ["现金"] * (methods["max_items"] + 1), "too_many_items"),
+        ("settlement_methods", ["现金", "长" * (methods["max_len"] + 1)], "text_too_long"),
+    ):
+        r = put(key, value)
+        assert r.status_code == 400 and r.json()["code"] == code, (key, r.text)
+    assert _audit_rows(session) == before, "被拒的请求不许留审计"
+    assert put("app_name", "我们家").status_code == 200
+    assert put("settlement_methods", ["现金", "PayPay"]).status_code == 200
+
+
+def test_default_rules_padded_with_junk_are_refused(client: TestClient, auth, session: Session) -> None:
+    """试算只管规则能不能用，不管多余的键：夹带几百 KB 垃圾的规则原来照存"""
+    junk = {"mode": "ratio", "equal_weight": 1, "junk": "x" * 5000}
+    cid = client.post("/api/categories", headers=auth, json={"name": "日用"}).json()["id"]
+    before = _audit_rows(session)
+    r = client.put("/api/settings/default_rule", headers=auth, json={"value": junk})
+    assert r.status_code == 400 and r.json()["code"] == "bad_rule"
+    r = client.patch(f"/api/categories/{cid}", headers=auth, json={"default_rule_json": junk})
+    assert r.status_code == 400 and r.json()["code"] == "bad_rule"
+    assert _audit_rows(session) == before
+    assert client.put("/api/settings/default_rule", headers=auth,
+                      json={"value": {"mode": "ratio", "equal_weight": 1}}).status_code == 200

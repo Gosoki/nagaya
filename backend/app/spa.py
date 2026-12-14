@@ -6,6 +6,7 @@ SPA 回退、缓存头、把这屋自己的 App 名字写进 index.html。main.p
 
 from __future__ import annotations
 
+import os
 import re
 from html import escape
 from pathlib import Path
@@ -18,7 +19,8 @@ from app.db import engine
 from app.routers import appearance
 from app.services import settings as settings_svc
 
-DIST = Path(__file__).parents[2] / "frontend" / "dist" / "pwa"
+# 可以指到别处：run-e2e.sh 把前端打到自己的 dist/e2e，不碰 8000 正在发的 dist/pwa
+DIST = Path(os.getenv("NAGAYA_DIST", Path(__file__).parents[2] / "frontend" / "dist" / "pwa"))
 
 #: assets/ 下全是内容哈希文件名，内容一变文件名就变，可以永久缓存
 IMMUTABLE = "public, max-age=31536000, immutable"

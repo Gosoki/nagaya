@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-import datetime as dt
+import os
+import tempfile
+
+# 测试一律不碰 data/nagaya.db：spa._index()、manifest、test_ops 直接用模块级 engine，
+# 不改这里就会连上真库（生产机上跑一次就是生产库），库不在时还会在 data/ 旁边建空库和 .secret。
+# 强制覆盖，不用 setdefault：shell 里 export 了真库路径也不能被沿用
+os.environ["NAGAYA_DB"] = os.path.join(tempfile.mkdtemp(prefix="nagaya-test-"), "nagaya.db")
+
+import datetime as dt  # noqa: E402
 
 import pytest
 from sqlalchemy.pool import StaticPool
@@ -16,6 +24,23 @@ from app.main import app as fastapi_app
 from app.models import Member
 from app.services import settings as settings_svc
 from app.services.settings import seed_settings
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _scratch_module_db():
+    """给上面那个临时库建表、写默认设置：走模块级 engine 的那几条（首页、manifest）要读 setting。
+    跑完连目录一起删"""
+    import shutil
+
+    from app import models  # noqa: F401  确保表都注册进 metadata
+    from app.db import DB_PATH, engine
+
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as s:
+        seed_settings(s)
+    yield
+    engine.dispose()
+    shutil.rmtree(DB_PATH.parent, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)

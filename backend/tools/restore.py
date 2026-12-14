@@ -326,7 +326,8 @@ def main(argv: list[str]) -> None:
         # 会算出同一个目录名，而 shutil.move 到一个已存在的**文件**是静默覆盖 ——
         # 第二次抹掉的正是第一次好心留下的那本真账本。实测：3 笔只在活账本里的账
         # 就此永久消失，退出码 0，零提示。
-        aside = DB_PATH.parent / f"replaced-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        # 时间按 JST，和备份文件名同一个钟（服务器/容器时区不一定是日本）
+        aside = DB_PATH.parent / f"replaced-{dt.datetime.now(JST).strftime('%Y%m%d-%H%M%S')}"
         n = 1
         while aside.exists():                 # 同一秒里跑两次也不许撞
             n += 1

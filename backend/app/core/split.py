@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from fractions import Fraction
 from typing import Any, Literal, Mapping, Sequence
@@ -174,6 +175,11 @@ def split(
     raise SplitError("unknown_mode", f"未知的分摊模式：{mode}", mode=mode)
 
 
+#: 一条默认规则序列化之后最多多少字节（ensure_ascii，一个字符一个字节）。正常的规则几十个字节，
+#: 只防滥用；是格式上限不是判定阈值，不进 settings_spec
+MAX_RULE_JSON = 4096
+
+
 def try_default_rule(rule: Mapping[str, Any], member_ids: Sequence[int]) -> None:
     """一条要拿来当**默认**的规则（全局默认、分类默认）用不用得了。用不了就抛 RuleError / SplitError。
 
@@ -185,7 +191,11 @@ def try_default_rule(rule: Mapping[str, Any], member_ids: Sequence[int]) -> None
         整除的那几种情况会把坏规则放过去（比如余数规则写坏了，1000/2 人不报）。
 
     设置面板和分类原来各写一份，已经分了叉：分类那份只试 1000，定额规则只有合计恰好 ¥1,000 才收
+
+    还要卡大小：试算不管多余的键，夹带几百 KB 的垃圾也能存进去，而每次改的前后值都整段进审计
     """
+    if len(json.dumps(rule)) > MAX_RULE_JSON:
+        raise SplitError("rule_too_big", "默认规则太大了")
     if rule.get("mode") == "exact":
         raise SplitError("exact_default", "默认规则不能是定额：定额要和每一笔的总额对上")
     order = [str(i) for i in member_ids]

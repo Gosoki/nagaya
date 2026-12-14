@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, status
 from sqlmodel import Session, select
 
@@ -17,6 +19,11 @@ router = APIRouter(prefix="/api/categories", tags=["categories"])
 
 #: 文字字段的上限（和账目、备忘一样只防滥用，正常用碰不到）。不设的话一个分类名能塞进几兆
 MAX_TEXT = {"name": 64, "icon": 64, "color": 64, "note": 2_000}
+#: 图标只许是 Material 图标名、颜色只许是 #rrggbb。界面上本来只能从固定列表和色板里挑；
+#: 不卡的话 `img:https://…` 会被 QIcon 渲染成 <img>、`url(…)` 进了 style 的 background，
+#: 每个人打开 App 浏览器都去请求外面的地址。是格式约束不是判定阈值，不进 settings_spec
+ICON_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
 def _check(session: Session, body: CategoryIn, *, me: int | None = None) -> None:
@@ -34,6 +41,10 @@ def _check(session: Session, body: CategoryIn, *, me: int | None = None) -> None
         value = getattr(body, field)
         if isinstance(value, str) and len(value) > limit:
             raise AppError("text_too_long", f"category {field} too long", field=field, limit=limit)
+    if body.icon is not None and not ICON_RE.match(body.icon):
+        raise AppError("bad_icon", "icon must be a material icon name", field="icon")
+    if body.color is not None and not COLOR_RE.match(body.color):
+        raise AppError("bad_color", "color must be #rrggbb", field="color")
     if body.default_payer_id is not None and session.get(Member, body.default_payer_id) is None:
         raise AppError("not_found", "member not found", what="member", member_id=body.default_payer_id)
     if body.default_rule_json is not None:

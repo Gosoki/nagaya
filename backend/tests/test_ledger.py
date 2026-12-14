@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import random
+from pathlib import Path
 
 import pytest
 from sqlmodel import Session, select
@@ -412,6 +414,49 @@ def test_away_only_touches_that_category_and_untouched_splits(session, members) 
     transfer = create_entry(session, actor_id=c.id, kind=EntryKind.settlement, on=SEP, amount=500,
                             payer_id=c.id, to_member_id=a.id)
     assert shares_of(session, transfer.id) == {a.id: 500}
+    refund = create_entry(session, actor_id=a.id, kind=EntryKind.income, on=SEP, amount=-3_000,
+                          payer_id=a.id, category_id=food.id)
+    assert shares_of(session, refund.id)[c.id] == -1_000, "伙食的退款/返现：离家的人照分"
+
+
+AWAY_CASES = json.loads(
+    (Path(__file__).parents[2] / "tests" / "fixtures" / "away_cases.json").read_text(encoding="utf-8")
+)["cases"]
+
+
+@pytest.mark.parametrize("case", AWAY_CASES, ids=[c["name"] for c in AWAY_CASES])
+def test_away_shared_fixture(session, members, case) -> None:
+    """离家 + 起步规则的共享 fixture（前端 away.spec.ts 跑的是同一份）。
+
+    走接口那条真实链：分类带默认规则、create_entry 收到 category_rule、没送 rule"""
+    a, b, c = members
+    ids = {"a": a.id, "b": b.id, "c": c.id, "d": max(m.id for m in members) + 100}
+
+    def to_ids(seed):
+        if seed is None:
+            return None
+        out = dict(seed)
+        for field in ("weights", "adjustments", "exact"):
+            if field in out:
+                out[field] = {str(ids[k]): v for k, v in out[field].items()}
+        return out
+
+    seed = to_ids(case["seed"])
+    food = Category(name="伙食", monthly=False, default_rule_json=seed)
+    session.add(food)
+    session.commit()
+    session.refresh(food)
+    settings_svc.set_(session, "away_category_id", food.id)
+    settings_svc.set_(session, "remainder_to", case["remainder_to"])
+    for m in members:
+        m.away = any(ids[k] == m.id for k in case["away"])
+        session.add(m)
+    session.commit()
+    e = create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=case["amount"],
+                     payer_id=ids[case["payer"]], category_id=food.id,
+                     category_rule=food.default_rule_json, rule=None,
+                     member_ids=[ids[k] for k in case["keys"]])
+    assert shares_of(session, e.id) == {ids[k]: v for k, v in case["expect"].items()}
 
 
 def test_away_with_everyone_away_leaves_the_split_alone(session, members) -> None:
