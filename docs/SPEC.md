@@ -248,7 +248,7 @@ SQLite（WAL）。表结构走 **Alembic**（D18，2026-09-23 切过来）：基
 ```
 member        成员（退出的人不删，只填 left_on —— 历史账要能追溯到人）
   id, name(登录名), display_name, color, display_order, joined_on, left_on(可空)
-  password_hash, lang(zh|ja), avatar(WebP 二进制), avatar_version, created_at
+  password_hash, lang(zh|ja), avatar(WebP 二进制), avatar_version, away(离家开关，D42), created_at
 member_pref   个人偏好（深浅色、主题色）：一人一项一行（D37）
   member_id, key, value, updated_at
 

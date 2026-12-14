@@ -302,6 +302,7 @@ App 名字和图标在「应用设置」那张卡片里改。`settlement_methods
 | `NAGAYA_CORS` | `localhost:9000,5173` | 前端开发服务器的源，只在开发时用得上 |
 | `NAGAYA_YES` | 空 | `deploy.sh` 设了就什么都不问、全用默认 |
 | `NAGAYA_PORT` / `NAGAYA_UID` / `NAGAYA_GID` | 8000 / 0 / 0 | Docker 部署时写在项目根目录的 `.env` 里：对外端口、容器以谁的身份写文件（`deploy.sh --docker` 会替你写） |
+| `NAGAYA_DIST` | `frontend/dist/pwa` | 后端发哪个前端目录（`run-e2e.sh` 指到 `frontend/dist/e2e`） |
 | `NAGAYA_URL` | `http://127.0.0.1:8765` | E2E 打哪个服务（`run-e2e.sh` 会自己设；默认值故意不是 8000） |
 | `E2E_PORT` | `8765` | `run-e2e.sh` 起测试服务用的端口 |
 
@@ -317,8 +318,8 @@ cd frontend && npm run dev          # localhost:9000，/api 代理到 8000，改
 ### 测试
 
 ```bash
-cd backend  && .venv/bin/python -m pytest   # 372 条：算法 / 账本 / 账单 / API / 边界输入 / 随机操作序列 / 备份恢复 / 迁移
-cd frontend && npm test                     # 279 条：分摊引擎（对后端 fixture）+ 若干守卫（对比度、缓存竞态……）
+cd backend  && .venv/bin/python -m pytest   # 399 条：算法 / 账本 / 账单 / API / 边界输入 / 随机操作序列 / 备份恢复 / 迁移
+cd frontend && npm test                     # 315 条：分摊引擎（对后端 fixture）+ 若干守卫（对比度、缓存竞态……）
 ./run-e2e.sh                                # 49 条：375px 手机视口，真浏览器（WebKit）
 ```
 
@@ -329,7 +330,7 @@ cd frontend && npm test                     # 279 条：分摊引擎（对后端
 
 `run-e2e.sh` 用**自己的端口（8765）和自己的库**（`backend/data/e2e.db`）：每次重置到确定基线、
 跑完删掉，不碰 8000 上那个服务和 `nagaya.db`。E2E 是真往库里写的，不重置的话残渣会让下一轮的
-用例红在一个跟它毫无关系的地方。它会重新打包前端（`dist/pwa` 和线上共用，打出来的就是当前代码）。
+用例红在一个跟它毫无关系的地方。它把前端打包到自己的 `frontend/dist/e2e`，不碰 8000 在发的 `dist/pwa`。
 
 改了后端的分摊算法，要重新生成那 500 条随机用例：`cd backend && .venv/bin/python -m tools.gen_random_cases`。
 
@@ -369,7 +370,7 @@ backend/
     settings_spec.py  设置项登记表（加一个面板可改的设置，从这里下手）
     errors.py      路由层的错误码（前端按码出中日文案）
   alembic/         迁移（versions/README.md 是改表的步骤）
-  tools/           add_member / restore / seed_dev / gen_random_cases / gen_icons
+  tools/           add_member / restore / checkup / seed_dev / gen_random_cases / gen_icons
   tests/
 frontend/
   src/
