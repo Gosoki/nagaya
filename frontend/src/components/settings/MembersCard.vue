@@ -75,9 +75,10 @@
               </q-btn>
               <!-- 离家模式：回老家、出差这几天，新记的伙食（设置里那一类）默认不算他。
                    和入住 / 搬走日一样谁都能切 —— 人在老家多半不会自己打开 app 去开。
-                   不改任何已经记下的账，所以不用确认 -->
+                   不改任何已经记下的账，所以不用确认。
+                   已搬走的人只在还开着离家时显示，用来关掉残留（搬走不自动清离家） -->
               <q-btn
-                v-if="m.is_active"
+                v-if="m.is_active || m.away"
                 dense flat no-caps size="sm" class="date-btn away-btn"
                 icon="luggage"
                 :color="m.away ? 'warning' : 'grey-6'"

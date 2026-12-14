@@ -211,11 +211,15 @@ async function add() {
  * 给一次撤销的机会，误删一项的代价不该是「去数据库里捞」。
  */
 function remove(c: Category) {
+  // 「确定」连点两下 onOk 会跑两遍 —— 第二遍直接丢掉，不然就是两条「已删掉」
+  let fired = false
   $q.dialog({
     title: t('monthly.removeItem'),
     message: t('monthly.removeConfirm', { name: c.name }),
     cancel: true,
   }).onOk(async () => {
+    if (fired) return
+    fired = true
     // save() 自己已经把错弹出来了。这里必须看它的脸色：原来无论成没成都照样
     // 弹一句绿色的「已删掉」，而那个撤销按钮点下去还会再静默失败一次
     if (!(await save(c, { archived: true }))) return

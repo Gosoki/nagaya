@@ -87,9 +87,8 @@ export const useMeta = defineStore('meta', () => {
   }
 
   /**
-   * 上一次拿到的那份（原样的 JSON 串）。切回前台、改完设置都会重拉一遍，
-   * 而十有八九什么都没变 —— 没变就**不换数组**：换了的话 byId、在籍名单这些
-   * computed 全部作废，账目页几百行跟着整个重画一遍
+   * 上一次落进本机缓存的那份服务器原样（JSON 串），只用来判断要不要再写一遍 localStorage。
+   * 「要不要换数组」不看它，看屏上那份（见 load）
    */
   let last = ''
 
@@ -130,16 +129,23 @@ export const useMeta = defineStore('meta', () => {
       ])
       if (my !== seq) return
       const json = JSON.stringify({ m, c, s })
-      if (json === last) return
-      last = json
+      // 服务器那份变了才写缓存
+      if (json !== last) {
+        last = json
+        try {
+          localStorage.setItem(CACHE_KEY, json)
+        } catch {
+          /* 隐私模式下存不了就算了，只是下次离线启动没得回退 */
+        }
+      }
+      // 切回前台、改完设置都会重拉一遍，而十有八九什么都没变 —— 没变就**不换数组**：
+      // 换了的话 byId、在籍名单这些 computed 全部作废，账目页几百行跟着整个重画一遍。
+      // **和屏上那份比，不和上次拉到的比**：各处保存后只就地换了本地数组、没动 last，
+      // 别人再把值改回原样时，服务器那份和 last 一字不差，却和屏上不一样
+      if (json === JSON.stringify({ m: members.value, c: categories.value, s: settings.value })) return
       members.value = m
       categories.value = c
       settings.value = s
-      try {
-        localStorage.setItem(CACHE_KEY, json)
-      } catch {
-        /* 隐私模式下存不了就算了，只是下次离线启动没得回退 */
-      }
     } catch (e) {
       // 有缓存就照常开门；一次都没成功过（新装的 PWA 首次就离线）才认输
       if (my === seq && !useCached()) throw e

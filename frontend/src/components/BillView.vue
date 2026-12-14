@@ -1285,17 +1285,19 @@ async function doCut() {
       }
       const withMonthly = picked.includes('monthly')
       const st = await api.post<Statement>(`/api/statements?include_monthly=${withMonthly}${after.query}`)
-      // 出完账立刻把「谁给谁多少」摆出来 —— 这是出账之后马上要做的事，
-      // 不该让人再自己翻回去找
-      const cut = await api.get<Bill>(`/api/statements/${st.id}/bill`)
-      cutResult.value = cut
       // 出账把所有缓存都变旧了（草稿清空、多出一张单子、固定费整批挪走），整体重取。
       // **固定费那份缓存以前不在这里面**，于是切回「未出账」会把刚出账的那批
-      // 当本期草稿画出来，还可点可改
+      // 当本期草稿画出来，还可点可改。
+      // **先作废、先切过去，再取方案**：取方案那一发断了网也不能把这两步跳过去
       bills.invalidate()
       bills.tab = 'current'         // 出完账就该看这张新单子；地址不动
-      // **出成了就是出成了。** 下面这几次重取断了网，不许再冒一条「连不上服务器」——
-      // 结果框就摆在那儿，配上一条红字，人会以为没出成
+      // **出成了就是出成了。** 下面这几次取数断了网，不许再冒一条「连不上服务器」——
+      // 结果框就摆在那儿，配上一条红字，人会以为没出成。
+      // 出完账立刻把「谁给谁多少」摆出来 —— 这是出账之后马上要做的事，
+      // 不该让人再自己翻回去找；取不到就说一句去哪儿看
+      const cut = await api.get<Bill>(`/api/statements/${st.id}/bill`).catch(() => null)
+      if (cut) cutResult.value = cut
+      else $q.notify({ type: 'warning', message: t('bill.cutDoneNoPlan') })
       await bills.ensure('current').catch(() => {})
       void bills.loadMonthly('draft').catch(() => {})   // 顺手补热，切回草稿不白闪
       // 记一笔那屏的「日期不许选回已出账范围」靠 ledger.prevCutAt，

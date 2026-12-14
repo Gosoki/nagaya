@@ -175,6 +175,7 @@ import { useI18n } from 'vue-i18n'
 
 import type { Member } from 'src/api/types'
 import MemberAvatar from 'src/components/MemberAvatar.vue'
+import { awaySeed, seedResetKey } from 'src/core/away'
 import { SplitError, split } from 'src/core/split'
 import { seedToRatio } from 'src/core/seed'
 import { digitsOf, toHalfWidth } from 'src/digits'
@@ -194,6 +195,13 @@ const props = defineProps<{
    * touched 就置位，保存时把显式的 1:1:1 传上去，把分类的固定金额规则顶掉了。
    */
   seedRule?: Record<string, unknown> | null
+  /**
+   * 离家模式默认剔掉的人（id 字符串）。null / 不给 ＝ 离家规则不管这一笔（改旧账、不是支出、
+   * 不是离家那一类、固定费面板）；数组（可以是空的）＝ 管着，起步时按 core/away.awaySeed 剔人。
+   * **剔人放在这里面、不让外面先剔好再当 seedRule 传进来**：剔过的规则按在籍名单逐人展开，
+   * 谁离家、谁在籍一变它的 JSON 就变，会被下面「换了分类」那条当成换分类，把人调好的比例冲掉
+   */
+  away?: string[] | null
   /**
    * 这笔账的 id。只在「余数归谁 ＝ 逐笔轮转」时才用得上 —— 后端的轮转依据是
    * `entry.id`，不给的话这边恒为 0，除不尽的每一笔（三个人分摊里大多数）
@@ -232,7 +240,8 @@ const lastAdj = ref<Record<string, number>>({})
 
 function resetWeights() {
   // 起步规则 → 比例 + 调整额。和「没碰过就存」用的是同一个函数（src/core/seed.ts）
-  const seeded = seedToRatio(props.seedRule ?? null, props.members.map((m) => String(m.id)))
+  const keys = props.members.map((m) => String(m.id))
+  const seeded = seedToRatio(awaySeed(props.seedRule ?? null, keys, props.away ?? []), keys)
   weights.value = seeded.weights
   adjustments.value = seeded.adjustments
   typing.value = {}
@@ -268,12 +277,21 @@ watch(
 )
 // 换了分类 → 换一套默认规则重来。touched 一并清掉，否则会把上一个分类的规则带过去。
 // **只认真正换了内容的**：categoryById 重算一次就会给出一个内容相同的新对象，
-// 按引用比的话，一次无关的成员刷新就能把用户调好的比例冲掉
+// 按引用比的话，一次无关的成员刷新就能把用户调好的比例冲掉。
+// 离家规则管不管这一笔也算进去（core/away.seedResetKey）：从一个没规则的分类切到伙食，起步规则同是 null
 watch(
-  () => JSON.stringify(props.seedRule ?? null),
+  () => seedResetKey(props.seedRule ?? null, props.away ?? null),
   () => {
     touched.value = false
     resetWeights()
+  },
+)
+// 离家的是谁变了（meta 重取时室友刚切了离家、日期挪过谁的入住日）：没动过的跟着重来，
+// **动过的不动** —— 和上面参与人变了是同一个规矩；提示由外面跟着改
+watch(
+  () => (props.away ?? []).join(','),
+  () => {
+    if (!touched.value) resetWeights()
   },
 )
 

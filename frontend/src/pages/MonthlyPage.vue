@@ -7,7 +7,7 @@
 <template>
   <q-page class="q-pb-xl">
     <div v-if="statementId !== null" class="page-head">
-      <q-btn dense flat round icon="arrow_back" @click="goBack" />
+      <q-btn dense flat round icon="arrow_back" :aria-label="t('common.back')" @click="goBack" />
       <div class="col text-weight-medium">{{ label }}</div>
     </div>
     <MonthlyFixed :statement-id="statementId" />
@@ -16,12 +16,14 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 
 import MonthlyFixed from 'src/components/MonthlyFixed.vue'
 import { statementLabel } from 'src/statement'
 import { useBills } from 'src/stores/bills'
 
+const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 

@@ -6,7 +6,7 @@
  * 不拦、不改、不替人丢。判错的代价是多点一下，替人做了决定的代价是记错钱。
  * 纯函数、不碰 i18n，和 core/transfers 一个做法，好写单测（test/entry-checks.spec.ts）。
  */
-import type { Entry, Member } from 'src/api/types'
+import type { Entry, EntryKind, Member } from 'src/api/types'
 
 /**
  * 一笔转账看着可疑的地方（看此刻的余额和此刻的方案，余额取不到就别问）：
@@ -84,4 +84,14 @@ export function payerAbsence(m: Pick<Member, 'joined_on' | 'left_on'>, date: str
   if (date < m.joined_on) return 'notYet'
   if (m.left_on && date > m.left_on) return 'left'
   return null
+}
+
+/**
+ * 保存前只问「这笔是什么」、不挂兜底分类的那几种（D35）：帮买和收入。
+ * 它们本来就不挂分类，标题一空就是「备注和分类都没有」—— 过三个月自己都认不出来。
+ * 帮买不能走 ensureCategory 的后半段：挂上「其他」就混进家里的分类统计了（D40）。
+ * 普通转账不问：谁转给谁本身就说清了
+ */
+export function needsLabelOnly(kind: EntryKind, isHelpBuy: boolean): boolean {
+  return isHelpBuy || kind === 'income'
 }

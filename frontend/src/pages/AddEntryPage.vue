@@ -135,13 +135,14 @@
           :members="splitMembers"
           :payer-id="payerId"
           :seed-rule="seedRule"
+          :away="awayIds"
           :entry-id="editingId"
           @change="onSplitChange"
         />
         <!-- 离家模式默认剔了谁，说出来：分摊里他是「不参与」，不写一句的话看着像是谁误点的 -->
-        <div v-if="awayMembers.length" class="away-hint row items-center no-wrap">
+        <div v-if="awayHinted.length" class="away-hint row items-center no-wrap">
           <q-icon name="luggage" size="14px" class="q-mr-xs" />
-          <span>{{ t('entry.awayHint', { names: awayMembers.map((m) => m.display_name).join('、') }) }}</span>
+          <span>{{ t('entry.awayHint', { names: awayHinted.map((m) => m.display_name).join('、') }) }}</span>
         </div>
       </div>
     </div>
@@ -269,8 +270,8 @@ import { statementLabel } from 'src/statement'
 import type { Bill, BillTransfer, Entry, EntryKind, EntryPayload, Member } from 'src/api/types'
 import AmountInput from 'src/components/AmountInput.vue'
 import { useSavedNotice } from 'src/composables/savedNotice'
-import { payerAbsence, recentTwin, transferDoubt } from 'src/core/entryChecks'
-import { awaySeed } from 'src/core/away'
+import { needsLabelOnly, payerAbsence, recentTwin, transferDoubt } from 'src/core/entryChecks'
+import { awayDropped, newEntryRule } from 'src/core/away'
 import { helpBuyFor } from 'src/core/helpBuy'
 import { sendConfirmingJump } from 'src/core/entryEdit'
 import { jumpFactor } from 'src/core/monthlyRows'
@@ -279,7 +280,7 @@ import MemoPanel from 'src/components/MemoPanel.vue'
 import SplitEditor from 'src/components/SplitEditor.vue'
 import { KIND_PALETTE } from 'src/theme'
 import { useAuth } from 'src/stores/auth'
-import { useDrafts } from 'src/stores/drafts'
+import { shouldKeepAsDraft, useDrafts } from 'src/stores/drafts'
 import { useLedger } from 'src/stores/ledger'
 import { useMeta } from 'src/stores/meta'
 import { useNav } from 'src/stores/nav'
@@ -547,25 +548,39 @@ function onAskHide() {
 }
 
 /**
- * 离家模式：这一笔里会被默认剔掉的人。只有**新记的支出**、分类正是设置里那一类（默认伙食）时才算；
- * 改旧账不套 —— 后端也是这个口径（ledger._away_here），预览和存下去的才一样。
- * 全员都离家时不剔（awaySeed 原样返回），也就不提示
+ * 离家规则管不管这一笔：只有**新记的支出**、分类正是设置里那一类（默认伙食）时才管；
+ * 改旧账不套 —— 后端也是这个口径（ledger._away_here），预览和存下去的才一样
+ */
+const awayApplies = computed(() => {
+  if (editingId.value !== null || kind.value !== 'expense') return false
+  const cat = meta.setting<number | null>('away_category_id', null)
+  return cat !== null && categoryId.value === cat
+})
+/**
+ * 离家模式：这一笔里交给分摊编辑器去剔的人（剔人在 SplitEditor 里，按 core/away.awaySeed）。
+ * 全员都离家时不剔（awaySeed 原样返回）
  */
 const awayMembers = computed(() => {
-  if (editingId.value !== null || kind.value !== 'expense') return []
-  const cat = meta.setting<number | null>('away_category_id', null)
-  if (cat === null || categoryId.value !== cat) return []
+  if (!awayApplies.value) return []
   const away = splitMembers.value.filter((m) => m.away)
   return away.length < splitMembers.value.length ? away : []
 })
-/** 交给分摊编辑器的起步规则：这笔自己的 → 分类默认，再按离家模式剔人 */
-const seedRule = computed(() =>
-  awaySeed(
-    ownRule.value ?? selectedCategoryRule.value,
+/** 交给分摊编辑器的离家名单：null ＝ 离家规则不管这一笔 */
+const awayIds = computed(() => (awayApplies.value ? awayMembers.value.map((m) => String(m.id)) : null))
+/**
+ * 提示里只列**真被剔掉**的人（core/away.awayDropped）：定额规则、剔完剩下的人权重全 0 时
+ * awaySeed 原样返回、没剔人；规则里本来就是 0 的人也不算被剔。不然提示说「不算 X」，预览却是 X 担着
+ */
+const awayHinted = computed(() => {
+  const ids = awayDropped(
+    seedRule.value,
     splitMembers.value.map((m) => String(m.id)),
-    awayMembers.value.map((m) => String(m.id)),
-  ),
-)
+    awayIds.value ?? [],
+  )
+  return awayMembers.value.filter((m) => ids.includes(String(m.id)))
+})
+/** 交给分摊编辑器的起步规则：这笔自己的 → 分类默认。离家剔人由编辑器自己做（见它的 away） */
+const seedRule = computed(() => ownRule.value ?? selectedCategoryRule.value)
 
 /** 选中分类的默认分摊规则，交给编辑器当初始值 —— 否则预览和实际存下去的不是一回事 */
 const selectedCategoryRule = computed(
@@ -663,7 +678,7 @@ async function saveEdit() {
   if (busy.value || !canSave.value || payerId.value === null || editingId.value === null) return
   busy.value = true
   try {
-    if (!isHelpBuy.value && !(await ensureCategory())) return
+    if (needsLabelOnly(kind.value, isHelpBuy.value) ? !(await askLabel()) : !(await ensureCategory())) return
     // 只在付款人或日期真改了时问：left_on 常常是事后补标的，原样打开一笔老账再存不该被拦着问
     const before = loaded.value
     if ((!before || before.payer_id !== payerId.value || before.date !== date.value) && !(await payerHereOk())) return
@@ -903,22 +918,30 @@ const fallbackCategoryId = computed(() => meta.setting<number | null>('fallback_
  */
 async function ensureCategory(): Promise<boolean> {
   if (kind.value !== 'expense' || categoryId.value !== null) return true
-  if (!title.value.trim()) {
-    const typed = await new Promise<string | null>((resolve) => {
-      $q.dialog({
-        title: t('entry.needLabel'),
-        prompt: { model: '', type: 'text', maxlength: 40 },
-        cancel: true,
-      })
-        .onOk((v: string) => resolve(v))
-        .onCancel(() => resolve(null))
-    })
-    if (typed === null || !typed.trim()) return false
-    title.value = typed.trim()
-  }
+  if (!(await askLabel())) return false
   // 兜底分类没设（全新部署、或者在面板上清空了）就不带分类记 —— 备注已经说清
   // 这笔是什么了。原来这里 return false，按钮点了毫无反应，也没有一句话
   categoryId.value = fallbackCategoryId.value
+  return true
+}
+
+/**
+ * 备注空着就弹框问「这笔是什么」：填了写进备注 → true，取消或填空 → false（回表单，填的一字不动）。
+ * 帮买和收入只走这一步、不挂兜底分类（core/entryChecks.needsLabelOnly）
+ */
+async function askLabel(): Promise<boolean> {
+  if (title.value.trim()) return true
+  const typed = await new Promise<string | null>((resolve) => {
+    $q.dialog({
+      title: t('entry.needLabel'),
+      prompt: { model: '', type: 'text', maxlength: 40 },
+      cancel: true,
+    })
+      .onOk((v: string) => resolve(v))
+      .onCancel(() => resolve(null))
+  })
+  if (typed === null || !typed.trim()) return false
+  title.value = typed.trim()
   return true
 }
 
@@ -950,7 +973,9 @@ async function save() {
   if (busy.value || !canSave.value || payerId.value === null) return
   busy.value = true
   try {
-    if (!isHelpBuy.value && !(await ensureCategory())) return
+    // 人亲手改过的分摊，在补兜底分类之前先拿下来：补了分类，分摊面板会按新分类重来，把它吞掉
+    const shownRule = rule.value
+    if (needsLabelOnly(kind.value, isHelpBuy.value) ? !(await askLabel()) : !(await ensureCategory())) return
     const body = isHelpBuy.value ? helpBuyBody() : {
       kind: kind.value,
       date: date.value,
@@ -959,7 +984,9 @@ async function save() {
       to_member_id: kind.value === 'settlement' ? toMemberId.value : null,
       category_id: kind.value === 'expense' ? categoryId.value : null,
       title: title.value,
-      rule: kind.value === 'settlement' ? null : rule.value,
+      // 没动过分摊时多半发 null 交给后端继承；离家那一类例外，冻结屏幕上的预览发（core/away.newEntryRule）。
+      // 离线草稿里存的也是这一份 —— 补交时谁离家变了，也照记账那一刻屏幕上的分
+      rule: newEntryRule(kind.value, awayApplies.value, shownRule, rule.value, splitEl.value?.currentRule() ?? null),
     }
     // 存之前多问一句的那几条：都只问、默认按钮是「照记」，取消就回表单（填的一个字不动）
     if (!(await payerHereOk())) return
@@ -976,9 +1003,9 @@ async function save() {
       notifySaved(saved)
       reset()
     } catch (e) {
-      // 只有「连不上服务器」才转存草稿。金额方向错、账期已关这类是**服务器明确拒绝**，
-      // 存成草稿只会让人以后反复补交同一笔失败的账（D15）
-      if (e instanceof ApiError && e.code === 'network') {
+      // 只有「连不上服务器」和「登录过期」才转存草稿（drafts.shouldKeepAsDraft）。金额方向错、
+      // 账期已关这类是**服务器明确拒绝**，存成草稿只会让人以后反复补交同一笔失败的账（D15）
+      if (shouldKeepAsDraft(e)) {
         // **本机也存不进去**（站点存储被整个禁用）：别说「先存在本地了」、别清表单 ——
         // 那一笔只会活在内存里，切到后台被杀掉就没了。表单原样留着（幂等键也不换），
         // 有网了再点一次「记入账」就是这一笔
@@ -986,7 +1013,13 @@ async function save() {
           $q.notify({ type: 'negative', message: t('draft.notStored'), timeout: 6000 })
           return
         }
-        $q.notify({ type: 'warning', message: t('draft.savedOffline'), timeout: 2500 })
+        // 登录过期：页面正被跳去登录，这句得说清这一笔去哪了、回来怎么补交
+        const expired = e instanceof ApiError && e.code === 'unauthorized'
+        $q.notify({
+          type: 'warning',
+          message: expired ? t('draft.savedExpired') : t('draft.savedOffline'),
+          timeout: expired ? 6000 : 2500,
+        })
         reset()
       } else {
         $q.notify({

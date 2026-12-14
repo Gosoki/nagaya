@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { Entry } from '../src/api/types'
-import { payerAbsence, recentTwin, transferDoubt } from '../src/core/entryChecks'
+import { needsLabelOnly, payerAbsence, recentTwin, transferDoubt } from '../src/core/entryChecks'
 
 describe('转账：方向和量级（审计 #3）', () => {
   // 正 ＝ 别人欠他，负 ＝ 他欠别人。Go 被欠 20,000，Kan、Zen 各欠 10,000
@@ -95,9 +95,11 @@ describe('转账：刚才是不是有人记过一模一样的（审计 #21）', 
     expect(recentTwin([tx({ created_at: '2026-10-27T11:30:00' })], body, 48, now)).toBeNull()
   })
 
-  it('窗口之外、方向反了、金额不同、不是转账：都不算', () => {
+  it('窗口之外、方向反了、收款人不同、金额不同、不是转账：都不算', () => {
     expect(recentTwin([tx({ created_at: '2026-10-27T11:00:00' })], body, 48, now)).toBeNull()
     expect(recentTwin([tx({ payer_id: 1, to_member_id: 2 })], body, 48, now)).toBeNull()
+    // 只有收款人不同（Kan→Zen 和 Kan→Go 同额）：上面那条付款人一起换了，单靠付款人就挡住了
+    expect(recentTwin([tx({ to_member_id: 3 })], body, 48, now)).toBeNull()
     expect(recentTwin([tx({ amount_jpy: 5_000 })], body, 48, now)).toBeNull()
     expect(recentTwin([tx({ kind: 'expense' })], body, 48, now)).toBeNull()
   })
@@ -118,5 +120,17 @@ describe('付款人那天在不在籍（审计 #19）', () => {
     expect(payerAbsence(m, '2026-09-01')).toBe('left')
     expect(payerAbsence(m, '2026-03-31')).toBe('notYet')
     expect(payerAbsence({ joined_on: '2026-04-01', left_on: null }, '2030-01-01')).toBeNull()
+  })
+})
+
+describe('「这笔是什么」：帮买和收入也问名目（D35）', () => {
+  it('帮买、收入：只问名目，不挂兜底分类', () => {
+    expect(needsLabelOnly('settlement', true)).toBe(true)
+    expect(needsLabelOnly('income', false)).toBe(true)
+  })
+
+  it('支出走原来那套（问完记进兜底分类）；普通转账谁转给谁本身就说清了', () => {
+    expect(needsLabelOnly('expense', false)).toBe(false)
+    expect(needsLabelOnly('settlement', false)).toBe(false)
   })
 })

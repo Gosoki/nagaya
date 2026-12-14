@@ -38,6 +38,21 @@ function read(): Draft[] {
   }
 }
 
+/**
+ * 存一笔新账失败时，要不要转存成草稿。
+ *
+ * - network：连不上服务器（D15 本来的那条）
+ * - unauthorized：登录过期（token 固定 90 天）、或者在别的设备改了密码。client 收到 401 会把人
+ *   跳去登录页、记一笔那屏跟着卸载 —— 不转存的话填好的金额、备注、分摊全没了。后端在鉴权那一步
+ *   就挡下了、什么都没写，同一个 client_key 重新登录后补交不会记两遍；它也不是 D15 说的
+ *   「服务器明确拒绝这一笔」，原样换个 token 就能记上
+ *
+ * 别的错（金额方向、账期已关……）是服务器明确拒收，存成草稿只会让人反复补交同一笔失败的账
+ */
+export function shouldKeepAsDraft(e: unknown): boolean {
+  return e instanceof ApiError && (e.code === 'network' || e.code === 'unauthorized')
+}
+
 /** 写进本机。**写没写进去要说出来**（见 add）：别的调用方存不了就算了，至少别把页面弄崩 */
 function write(list: Draft[]): boolean {
   try {
@@ -51,6 +66,13 @@ function write(list: Draft[]): boolean {
 export const useDrafts = defineStore('drafts', () => {
   const auth = useAuth()
   const items = ref<Draft[]>(read())
+  // **同源的另一个页面也在读写这一份**（Android 主屏 PWA 和 Chrome 标签页共用 localStorage）：
+  // 那边存了 / 交了 / 丢了，这边的横幅和计数跟着变。store 是单例，挂一次、不用摘
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', (e) => {
+      if (e.key === KEY || e.key === null) items.value = read()
+    })
+  }
   /** 当前登录的这个人的草稿（加上没记名的老草稿） */
   // 没记名的（老版本存的、或者存的那一刻还没认出自己是谁 —— 离线冷启动）谁都给看：
   // 按「记名为 null」过滤的话，身份一认出来，这笔钱就既看不见、也交不了、也丢不掉
@@ -66,8 +88,10 @@ export const useDrafts = defineStore('drafts', () => {
    * 或者整页重载换新版之后就没了。现在调用方据此把表单留着，钱还在人眼前
    */
   function add(payload: EntryPayload, memberId: number | null): boolean {
+    // **以本机存储里最新的那份为底**，不拿内存里这份：另一个页面刚存的草稿，
+    // 这边整份写回去就把它冲掉了 —— 下面 remove / clear 同理
     const next = [
-      ...items.value,
+      ...read(),
       {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         savedAt: new Date().toISOString(),
@@ -81,15 +105,19 @@ export const useDrafts = defineStore('drafts', () => {
   }
 
   function remove(id: string) {
-    items.value = items.value.filter((d) => d.id !== id)
-    write(items.value)
+    const next = read().filter((d) => d.id !== id)
+    // 写不进去（存储被禁用）至少把内存里这条去掉，免得交上去的那笔还挂在横幅上
+    items.value = write(next) ? next : items.value.filter((d) => d.id !== id)
   }
 
-  /** 丢弃**自己的**草稿。别人的留着不动 */
+  /**
+   * 丢弃**自己的**草稿。别人的留着不动。
+   * 丢哪几条按人眼前看到的那几条算 —— 另一个页面刚存、这边还没显示出来的不能顺带扔掉
+   */
   function clear() {
     const drop = new Set(mine.value.map((d) => d.id))
-    items.value = items.value.filter((d) => !drop.has(d.id))
-    write(items.value)
+    const next = read().filter((d) => !drop.has(d.id))
+    items.value = write(next) ? next : items.value.filter((d) => !drop.has(d.id))
   }
 
   /**
