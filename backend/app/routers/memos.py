@@ -11,9 +11,9 @@ from sqlmodel import Session, select
 
 from app.auth import current_member
 from app.db import get_session
-from app.errors import AppError, not_found, reject_nulls
+from app.errors import AppError, not_found, refuse_stale, reject_nulls
 from app.models import Member, Memo, now_utc
-from app.schemas import MemoIn, MemoOut
+from app.schemas import MemoIn, MemoOut, MemoPatch
 
 router = APIRouter(prefix="/api/memos", tags=["memos"])
 
@@ -62,20 +62,25 @@ def create_memo(
 @router.patch("/{memo_id}", response_model=MemoOut)
 def update_memo(
     memo_id: int,
-    body: MemoIn,
+    body: MemoPatch,
     session: Session = Depends(get_session),
     _: Member = Depends(current_member),
 ):
     row = session.get(Memo, memo_id)
     if row is None:
         raise not_found("memo")
-    fields = body.model_dump(exclude_unset=True)
+    fields = body.model_dump(exclude_unset=True, exclude={"was"})
     reject_nulls(fields, ("title", "body", "display_order"))
     if "title" in fields and not (fields["title"] or "").strip():
         raise AppError("name_required", "memo needs a title")
     _check_len(fields.get("title"), fields.get("body"))
+    if "title" in fields:
+        fields["title"] = fields["title"].strip()
+    for key in ("title", "body"):
+        if key in fields:
+            refuse_stale(body.was, getattr(row, key), fields[key])
     for key, value in fields.items():
-        setattr(row, key, value.strip() if key == "title" else value)
+        setattr(row, key, value)
     row.updated_at = now_utc()
     session.add(row)
     session.commit()

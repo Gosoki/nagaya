@@ -77,12 +77,13 @@ def monthly_rows(session: Session, statement: Statement | None = None) -> dict[s
     # 所以得先告诉界面：点下去会记哪几项、多少钱、算谁垫的，哪几项记不了
     ready: dict[int, tuple[int, int | None]] = {}
     blocked: dict[int, dict[str, Any]] = {}
-    # 下面三样只给草稿，都是「提示一句、人来定」：
+    # 下面几样只给草稿，都是「提示一句、人来定」：
     suggest: set[int] = set()                           # 最近几期一模一样 → 问要不要开「和上期一样」
     elsewhere: dict[int, list[dict[str, Any]]] = {}     # 草稿里记在别的分类下、备注里写着这一项名字的
     rhythm: dict[int, tuple[int | None, int | None]] = {}   # 隔几期出现一次（出账时「还空着」分两段）
     # 分类没定规则的行，记的时候用的是全局默认 —— 「没写到谁」也得按它判
     global_rule = settings_svc.get(session, "default_rule")
+    hints: dict[int, dict[str, Any]] = {}               # 照上期之前看一眼的两句（_carry_hints）
     if draft is not None:
         todo, failed = _carry_plan(session, draft)
         ready = {c.id: (prev.amount_jpy, payer) for c, prev, payer, _ in todo}
@@ -92,6 +93,7 @@ def monthly_rows(session: Session, statement: Statement | None = None) -> dict[s
         suggest = _suggest_same_as_last(session, categories, cuts, seen)
         elsewhere = _maybe_elsewhere(session, categories, draft)
         rhythm = {c.id: _rhythm(cuts, seen.get(c.id, {})) for c in categories}
+        hints = _carry_hints(session, [c.id for c in categories])
     rows = []
     for c in categories:
         entry = mine.get(c.id)
@@ -124,8 +126,13 @@ def monthly_rows(session: Session, statement: Statement | None = None) -> dict[s
                 "default_payer_id": c.default_payer_id,
                 #: 每期金额都一样 —— 打开的话出账前会自动按上期金额记上
                 "same_as_last": c.same_as_last,
+                #: 照上期会连分法一起抄，这两样是「抄之前看一眼」（见 _carry_hints）。只提示
+                "carry_rule_changed": hints.get(c.id, _NO_HINT)["carry_rule_changed"] if c.same_as_last else None,
+                "last_two_differ": hints.get(c.id, _NO_HINT)["last_two_differ"],
                 "entry_id": entry.id if entry else None,
+                "rotate_seed": entry.rotation if entry else None,
                 "amount": entry.amount_jpy if entry else None,
+                "title": entry.title if entry else None,
                 "version": entry.version if entry else None,
                 #: 面板上显示的那一笔是谁垫的。原来前端从账单页的明细缓存里借着猜，
                 #: 缓存旧了或者本期超过 200 笔就是个猜出来的人
@@ -156,7 +163,7 @@ def monthly_rows(session: Session, statement: Statement | None = None) -> dict[s
                 #: 最近 same_as_last_hint_k 期这一项每期一笔、金额都一样 —— 问一句要不要开
                 #: 「和上期一样」。**只是个布尔，不带金额**（没开开关的项一分钱都不许漏过来，D21）
                 "suggest_same_as_last": c.id in suggest,
-                #: 草稿里记在别的分类下、备注里写着这一项名字的账（「其他·电费 ¥8,700」）。
+                #: 草稿里记在别的分类下、备注里写着这一项名字的账（「其他·电费 ¥8,700」，别名也认）。
                 #: 只是「是不是它？」—— 不算「已填」，不取消照上期，也不替人改分类
                 "maybe_elsewhere": elsewhere.get(c.id, []),
                 #: 出账时「X 还空着」分两段用：见 _rhythm
@@ -348,6 +355,7 @@ def _carry(session: Session, *, actor_id: int | None, only: set[int] | None) -> 
         # 它不在按钮上写着，就不该被记 —— 否则手填的那笔一存，同一项就是两笔
         todo = [t for t in todo if t[0].id in only]
         failed = [f for f in failed if f["category_id"] in only]
+    hints = _carry_hints(session, [t[0].id for t in todo])
     made: list[dict[str, Any]] = []
     for c, prev, payer, rule in todo:
         try:
@@ -369,7 +377,8 @@ def _carry(session: Session, *, actor_id: int | None, only: set[int] | None) -> 
             failed.append({"category_id": c.id, "name": c.name, "reason": getattr(e, "code", str(e))})
             continue
         # 付款人也报出来：通知里只写「房租 ¥120,000」的话，记成了谁垫的没人看得见
-        made.append({"category_id": c.id, "name": c.name, "amount": entry.amount_jpy, "payer_id": entry.payer_id})
+        made.append({"category_id": c.id, "name": c.name, "amount": entry.amount_jpy, "payer_id": entry.payer_id,
+                     **hints.get(c.id, _NO_HINT)})
     return {"created": made, "failed": failed}
 
 
@@ -497,6 +506,54 @@ def _last_multi(session: Session, last: dict[int, Entry]) -> dict[int, dict[str,
     return out
 
 
+_NO_HINT: dict[str, Any] = {"carry_rule_changed": None, "last_two_differ": False}
+
+
+def _carry_hints(session: Session, category_ids: list[int]) -> dict[int, dict[str, Any]]:
+    """最近两张含这一项的账单比一比，给「照上期」提两句：
+
+      * carry_rule_changed：上期的分法和再上一期不一样 ＝ 上期那一次性的改动（「这个月我多担 5,000」）
+        会被一起抄进来，给出上期那份 {weights?, adjustments?}；
+      * last_two_differ：两期金额不一样，照抄的那个数多半也得改。
+    不足两期、或者哪一期这一项不止一笔（没法说「上期是多少」）就都不提。**不影响照上期记不记。**
+    """
+    if not category_ids:
+        return {}
+    period = (
+        func.dense_rank().over(partition_by=Entry.category_id, order_by=Statement.cut_at.desc()).label("period")
+    )
+    ranked = (
+        select(Entry.id, period)
+        .join(Statement, Statement.id == Entry.statement_id)
+        .where(
+            Entry.category_id.in_(category_ids),
+            Entry.deleted_at.is_(None),
+            Entry.kind == EntryKind.expense,
+        )
+        .subquery()
+    )
+    found: dict[int, dict[int, list[tuple[int, dict[str, Any]]]]] = {}
+    for cid, n, amount, rule in session.exec(
+        select(Entry.category_id, ranked.c.period, Entry.amount_jpy, Entry.split_rule_json)
+        .join(ranked, ranked.c.id == Entry.id)
+        .where(ranked.c.period <= 2)
+    ):
+        found.setdefault(cid, {}).setdefault(n, []).append((amount, rule))
+    out: dict[int, dict[str, Any]] = {}
+    for cid, periods in found.items():
+        if [len(periods.get(n, ())) for n in (1, 2)] != [1, 1]:
+            continue
+        (amount, rule), (old_amount, old_rule) = periods[1][0], periods[2][0]
+        out[cid] = {
+            "carry_rule_changed": (
+                {k: rule[k] for k in ("weights", "adjustments") if rule.get(k)}
+                if ledger.split_shape(rule) != ledger.split_shape(old_rule) else None
+            ),
+            "last_two_differ": amount != old_amount,
+        }
+    return out
+
+
 def _appearances(
     session: Session, category_ids: list[int], cuts: list[int]
 ) -> dict[int, dict[int, tuple[int, int, int]]]:
@@ -558,14 +615,24 @@ def _norm(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold().strip()
 
 
+def _aliases(session: Session) -> dict[str, list[str]]:
+    """设置 fixed_aliases：「燃气=煤气,ガス」→ {燃气: [煤气, ガス]}，两边都过 _norm。写坏的那条当没有"""
+    out: dict[str, list[str]] = {}
+    for line in settings_svc.get(session, "fixed_aliases") or []:
+        name, eq, rest = _norm(line).partition("=")
+        if eq and name.strip():
+            out.setdefault(name.strip(), []).extend(w.strip() for w in rest.replace("、", ",").split(",") if w.strip())
+    return out
+
+
 def _maybe_elsewhere(
     session: Session, categories: list[Category], draft: list[Entry]
 ) -> dict[int, list[dict[str, Any]]]:
-    """草稿里记在**别的分类**下、备注里写着这一项名字的支出（「其他」备注「电费」）。
+    """草稿里记在**别的分类**下、备注里写着这一项名字（或别名）的支出（「其他」备注「电费」）。
 
     固定费记错了分类时，面板和出账框照样说「电费还空着」，人照着再填一次就重复了；
-    而那一笔在「本期其他」里看得见，却和这条提示连不上。分类名是用户自己录的，
-    不需要另一张词表。子串匹配会误报（「ガス」配上「ガスコンロ」），所以只问「是不是它？」——
+    而那一笔在「本期其他」里看得见，却和这条提示连不上。只比分类名不够：真账里六笔有四笔
+    写的是「ガス」「161kWh」「煤气」，所以加上设置里的别名（_aliases）。子串匹配会误报（「ガス」配上「ガスコンロ」），所以只问「是不是它？」——
     不算已填、不取消照上期、不改分类。
     """
     every = list(session.exec(select(Category)))
@@ -575,16 +642,20 @@ def _maybe_elsewhere(
         e for e in draft
         if e.kind == EntryKind.expense and e.category_id not in fixed and _norm(e.title)
     ]
+    aliases = _aliases(session)
     out: dict[int, list[dict[str, Any]]] = {}
     for c in categories:
         key = _norm(c.name)
         if not key:
             continue
+        words = [key, *aliases.get(key, [])]
         hits = [
             {"entry_id": e.id, "amount": e.amount_jpy,
              "category_name": names.get(e.category_id) if e.category_id is not None else None,
-             "title": e.title}
-            for e in pool if key in _norm(e.title)
+             "title": e.title,
+             # 「挪到这一项」就地改分类要用：乐观锁，和原样带回去的分法
+             "version": e.version, "rule": e.split_rule_json}
+            for e in pool if any(w in _norm(e.title) for w in words)
         ]
         if hits:
             out[c.id] = hits

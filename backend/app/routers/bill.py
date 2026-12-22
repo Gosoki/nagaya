@@ -6,14 +6,15 @@ from fastapi import APIRouter, Depends, status
 from sqlmodel import Session, select
 
 from app.auth import current_member
-from app.db import get_session
+from app.db import get_session, get_snapshot
 from app.errors import not_found
 from app.models import Member, Statement, today_jst
 from app.routers.entries import to_entry_out
-from app.schemas import BalancesOut, CarryIn, ConfirmIn, EntryOut, StatementOut
+from app.schemas import BalancesOut, CarryIn, ConfirmIn, EntryOut, ReviewAckIn, StatementOut
 from app.services import bill as bill_svc
 from app.services import monthly as monthly_svc
 from app.services import ledger as ledger_svc
+from app.services import review as review_svc
 
 router = APIRouter(prefix="/api", tags=["bill"])
 
@@ -25,15 +26,37 @@ def get_balances(session: Session = Depends(get_session), _: Member = Depends(cu
 
 
 @router.get("/bill")
-def current_bill(session: Session = Depends(get_session), _: Member = Depends(current_member)) -> dict:
+def current_bill(session: Session = Depends(get_snapshot), member: Member = Depends(current_member)) -> dict:
     """当前这张**还没出**的草稿账单：上次出账之后记的所有账。"""
-    return bill_svc.build_bill(session, None)
+    return bill_svc.build_bill(session, None, viewer_id=member.id)
+
+
+@router.post("/review/ack", status_code=status.HTTP_204_NO_CONTENT)
+def ack_review(
+    body: ReviewAckIn,
+    session: Session = Depends(get_session),
+    member: Member = Depends(current_member),
+):
+    """「待核对」里的一条点了「没问题」，全屋都不再列。
+
+    只认这个人此刻草稿上真有的那几条：账刚被改过（key 里的 version 旧了）就 404，
+    让人刷新一下看新的那条 —— 别替他确认一个没看过的数。别人已经点过的再点一次什么都不做。
+    """
+    if body.key not in bill_svc.review_keys(session, member.id):
+        raise not_found("review")
+    review_svc.ack(session, body.key, member.id)
+
+
+@router.delete("/review/ack", status_code=status.HTTP_204_NO_CONTENT)
+def unack_review(key: str, session: Session = Depends(get_session), _: Member = Depends(current_member)):
+    """撤销上面那一下。本来就没确认过的什么都不做"""
+    review_svc.unack(session, key)
 
 
 @router.get("/monthly")
 def monthly(
     statement_id: int | None = None,
-    session: Session = Depends(get_session),
+    session: Session = Depends(get_snapshot),
     _: Member = Depends(current_member),
 ) -> dict:
     """固定费。不传 statement_id ＝ 当前草稿，没录的就是空的（上期金额不预填，也不给参考值）。
@@ -77,7 +100,7 @@ def carry_monthly(
 
 
 @router.get("/statements", response_model=list[StatementOut])
-def list_statements(session: Session = Depends(get_session), _: Member = Depends(current_member)):
+def list_statements(session: Session = Depends(get_snapshot), _: Member = Depends(current_member)):
     """出过的账单，新的在前。带上金额和结清状态 —— 列表页每行都要显示。"""
     rows = list(session.exec(select(Statement).order_by(Statement.cut_at.desc())))
     # 批量拿金额和结清状态。逐张调的话 60 张就是 120 次查询，
@@ -97,7 +120,7 @@ def list_statements(session: Session = Depends(get_session), _: Member = Depends
 @router.get("/statements/{statement_id}/bill")
 def statement_bill(
     statement_id: int,
-    session: Session = Depends(get_session),
+    session: Session = Depends(get_snapshot),
     _: Member = Depends(current_member),
 ) -> dict:
     """某张出过的账单。**实时重算**，并附上「出账后有没有被改过」。

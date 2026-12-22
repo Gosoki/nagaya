@@ -205,6 +205,7 @@ def _checks(live: Path, snap: Path, from_file: bool, took_ms: float) -> Report:
     from sqlmodel import Session, select
 
     from app import migrate
+    from app.core.rotate import drift
     from app.db import engine
     from app.models import Statement
     from app.services import backup as backup_svc
@@ -397,7 +398,15 @@ def _checks(live: Path, snap: Path, from_file: bool, took_ms: float) -> Report:
         if edited:
             rep.note(f"出账后被改过的账单 {len(edited)} 张：{', '.join(edited[:20])}（账单页上各自标着，钱算得对）")
         if remainder == "rotate":
-            rep.note("余数归谁 ＝ 逐笔轮转：权重 0 的人也占轮转位（还挂着的那条）")
+            so_far = drift(
+                (e["amount_jpy"], rule, {str(m): v for m, v in shares[e["id"]].items()})
+                for e in entries if e["deleted_at"] is None and e["kind"] != "settlement"
+                for rule in [_json(e["split_rule_json"])]
+                if rule.get("remainder_to") == "rotate" and rule.get("mode", "ratio") == "ratio"
+            )
+            rep.note("余数归谁 ＝ 逐笔轮转，零头累计多担（+）/ 少担（−）：" + " / ".join(
+                f"{members[int(m)]['display_name'] if int(m) in members else m} {float(v):+.1f} 円"
+                for m, v in sorted(so_far.items(), key=lambda kv: int(kv[0]))))
         rep.note(f"转账方案：{'最少转账' if simplify else '按原始债权'}")
         _env(rep, live, bdir, every, from_file)
     finally:

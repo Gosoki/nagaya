@@ -6,7 +6,7 @@ test_invariants 直接调 service，只看 Σ余额、Σshares、Σclosing。这
 
 这里每个请求一个独立的 Session（和线上一样），每个 seed 一个临时文件库，「今天」是假的、
 会往前走。操作池：记支出 / 收入 / 转账 / 帮买、幂等键重放、改、删、恢复、出账（含不含固定费）、
-「确认已完成」（草稿和已出的）、照上期、改设置、成员搬走 / 回来、过几天。
+「确认已完成」（草稿和已出的）、照实时方案全部转清、照上期、改设置、成员搬走 / 回来、过几天。
 
 每一步之后做便宜的检查（逐笔 Σ分摊 ＝ 金额、Σ余额 ＝ 0、转账形状、冻结快照没被动过、
 没有 500）；每 25 步和最后一步做全套：逐张账单的行算术、上期结转首尾相接、方案能清零、
@@ -137,7 +137,7 @@ def ledger_factory(tmp_path: Path):  # noqa: ANN201
 
 class Fuzz:
     OPS = [("add", 22), ("income", 3), ("transfer", 5), ("helpbuy", 4), ("replay", 4), ("update", 13),
-           ("delete", 5), ("restore", 3), ("cut", 7), ("confirm", 8), ("carry", 4), ("settings", 2),
+           ("delete", 5), ("restore", 3), ("cut", 7), ("confirm", 8), ("payall", 2), ("carry", 4), ("settings", 2),
            ("member", 3), ("tick", 10)]
 
     def __init__(self, seed: int, engine, tokens: dict[int, str], clock: dict) -> None:  # noqa: ANN001
@@ -361,6 +361,21 @@ class Fuzz:
             if {k: v for k, v in bal.items() if v} != {k: v for k, v in self.balances().items() if v}:
                 self.fail("确认已完成之后的余额变化 ≠ 这一笔转账")
 
+    def op_payall(self) -> None:
+        """每个人都照着屏幕上「此刻」那份方案转了：账就该是平的，方案也该空了"""
+        b = self.req("GET", "/api/bill")
+        if b.status_code != 200:
+            return
+        act = set(self.active())
+        for t in b.json()["live_transfers"]:
+            self.req("POST", "/api/entries", who=t["from_id"] if t["from_id"] in act else None, json={
+                "kind": "settlement", "date": self.today.isoformat(), "amount_jpy": t["amount"],
+                "payer_id": t["from_id"], "to_member_id": t["to_id"],
+            })
+        if any(self.balances().values()):
+            self.fail(f"照实时方案全部转完，余额还不是 0：{self.balances()}")
+        self.full()
+
     def op_carry(self) -> None:
         m = self.req("GET", "/api/monthly")
         if m.status_code != 200:
@@ -443,19 +458,24 @@ class Fuzz:
     def bill_rows(self, b: dict, tag: str) -> None:
         rows = b["members"]
         for r in rows:
-            if r["opening"] + r["paid"] - r["owed"] + r["transferred_out"] - r["transferred_in"] != r["closing"]:
+            if min(r["paid"], r["collected"]) < 0:
+                self.fail(f"{tag} 垫付 / 代收出了负数：{r}")
+            if r["opening"] + r["paid"] - r["collected"] - r["owed"] + r["transferred_out"] - r["transferred_in"] != r["closing"]:
                 self.fail(f"{tag} 每人行的加减对不上：{r}")
         for key in ("opening", "closing"):
             if sum(r[key] for r in rows):
                 self.fail(f"{tag} Σ{key} ≠ 0")
-        total = b["total_expense"] + b["total_income"]
-        if sum(r["paid"] for r in rows) != total or sum(r["owed"] for r in rows) != total:
-            self.fail(f"{tag} Σ垫付 / Σ应担 ≠ 支出 + 收入")
+        if (sum(r["paid"] for r in rows), sum(r["collected"] for r in rows)) != (b["total_expense"], -b["total_income"]):
+            self.fail(f"{tag} Σ垫付 ≠ 支出，或 Σ代收 ≠ 收入")
+        if sum(r["owed"] for r in rows) != b["total_expense"] + b["total_income"]:
+            self.fail(f"{tag} Σ应担 ≠ 支出 + 收入")
         if b["help_total"] != sum(h["amount"] for h in b["help_items"]):
             self.fail(f"{tag} 帮买合计 ≠ 逐笔之和")
         if b["is_draft"]:
             self.clears({r["member_id"]: r["closing"] for r in rows}, b["transfers"], f"{tag} 的方案")
         self.clears(b["live_closing"], b["live_transfers"], f"{tag} 此刻的方案")
+        if not any(b["live_closing"].values()) and b["live_transfers"]:
+            self.fail(f"{tag} 谁都不欠谁了，方案还叫人转钱：{b['live_transfers']}")
         # 帮买独立重算：支出、不挂固定费、只有一个人担而且不是付款人
         where = "statement_id is null" if b["is_draft"] else f"statement_id = {b['statement_id']}"
         fixed = {c["id"] for c in self.categories() if c["monthly"]}
@@ -509,7 +529,7 @@ class Fuzz:
                 then = {m["member_id"]: m for m in snap["members"]}
                 now = {m["member_id"]: m for m in b["members"]}
                 diffs = [(mid, k) for mid in then.keys() | now.keys()
-                         for k in ("opening", "owed", "paid", "transferred_out", "transferred_in", "closing")
+                         for k in ("opening", "owed", "paid", "collected", "transferred_out", "transferred_in", "closing")
                          if then.get(mid, {}).get(k, 0) != now.get(mid, {}).get(k, 0)]
                 diffs += [k for k in ("total_expense", "total_income", "help_total", "entry_count")
                           if snap.get(k) != b.get(k)]

@@ -516,3 +516,58 @@ def test_an_existing_ledger_gets_the_away_category_pointed_at_food(session, memb
     settings_svc.set_(session, "away_category_id", None)
     default_away_category(session, fresh=False)
     assert settings_svc.get(session, "away_category_id") is None
+
+
+# ------------------------------------------------ 改动记录
+
+
+def test_history_tells_who_changed_what_from_first_to_last(client, auth, session: Session, members) -> None:
+    from app.services.bill import cut_statement
+
+    a, b, c = members
+    even = {"mode": "ratio", "weights": {str(m.id): 1 for m in members}}
+    e = create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=dt.date(2026, 9, 10),
+                     amount=1_800, payer_id=a.id, rule=even)
+    update_entry(session, e, actor_id=c.id, version=e.version, fields={},
+                 rule=even | {"adjustments": {str(c.id): -300}})
+    cut_statement(session, actor_id=a.id)                    # 出账打的 statement_id、version 不是谁改了它
+    session.refresh(e)
+    update_entry(session, e, actor_id=b.id, version=e.version,
+                 fields={"amount_jpy": 2_100, "title": "便当", "payer_id": b.id})
+    delete_entry(session, e, actor_id=a.id)
+    restore_entry(session, e, actor_id=b.id)
+    delete_entry(session, e, actor_id=a.id)                  # 删掉的也能查
+
+    r = client.get(f"/api/entries/{e.id}/history", headers=auth)
+    assert r.status_code == 200
+    rows = r.json()
+    A, B, C = (str(m.id) for m in members)
+    gone = lambda was: [{"field": "deleted", "before": was, "after": not was}]  # noqa: E731
+    assert [(x["member_id"], x["action"], x["changes"]) for x in rows] == [
+        (a.id, "create", []),
+        (c.id, "update", [{"field": "shares", "before": {A: 600, B: 600, C: 600}, "after": {A: 700, B: 700, C: 400}}]),
+        (b.id, "update", [
+            {"field": "amount_jpy", "before": 1_800, "after": 2_100},
+            {"field": "payer_id", "before": a.id, "after": b.id},
+            {"field": "title", "before": "", "after": "便当"},
+            {"field": "shares", "before": {A: 700, B: 700, C: 400}, "after": {A: 800, B: 800, C: 500}},
+        ]),
+        (a.id, "delete", gone(False)), (b.id, "restore", gone(True)), (a.id, "delete", gone(False)),
+    ]
+    assert [x["at"] for x in rows] == sorted(x["at"] for x in rows)
+    assert client.get("/api/entries/99999/history", headers=auth).json()["code"] == "not_found"
+    assert client.get(f"/api/entries/{e.id}/history").status_code == 401
+
+
+def test_history_shares_list_only_the_people_whose_part_moved(session: Session, members) -> None:
+    from app.services.audit import entry_history
+
+    a, b, c = members
+    e = create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=dt.date(2026, 9, 10), amount=1_000,
+                     payer_id=a.id, member_ids=[a.id, b.id],
+                     rule={"mode": "ratio", "weights": {str(a.id): 1, str(b.id): 1}})
+    # A 的份额没变；C 原来没有那一行，当 0
+    update_entry(session, e, actor_id=a.id, version=e.version, fields={}, member_ids=[a.id, b.id, c.id],
+                 rule={"mode": "ratio", "weights": {str(a.id): 2, str(b.id): 1, str(c.id): 1}})
+    assert entry_history(session, e.id)[1]["changes"] == [
+        {"field": "shares", "before": {str(b.id): 500, str(c.id): 0}, "after": {str(b.id): 250, str(c.id): 250}}]

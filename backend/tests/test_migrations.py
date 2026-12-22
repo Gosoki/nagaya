@@ -235,6 +235,42 @@ def test_upgrading_a_ledger_with_data_keeps_every_row(tmp_path: Path) -> None:
         con.close()
 
 
+def test_review_ack_can_be_taken_back_down(tmp_path: Path) -> None:
+    """退回 0002 再升上来：别的表一行不动。"""
+    db = tmp_path / "x.db"
+    _at_baseline(db)
+    con = sqlite3.connect(db)
+    con.executescript(_BASELINE_ROWS)
+    con.close()
+    migrate.upgrade(db, snapshot=False)
+
+    def dump() -> dict:
+        con = sqlite3.connect(db)
+        try:
+            tables = [r[0] for r in con.execute("select name from sqlite_master where type='table'")]
+            return {t: _rows(con, t) for t in tables if t != "alembic_version"}
+        finally:
+            con.close()
+
+    full = dump()
+    engine = migrate._engine(db)
+    with engine.connect() as conn, conn.begin():
+        command.downgrade(migrate._config(conn), "0002")
+    engine.dispose()
+    assert _version(db) == "0002"
+    # 退到 0002，后面的 0004（entry.rotate_seed）也跟着退：只比 entry 剩下的那些列
+    con = sqlite3.connect(db)
+    left = [r[1] for r in con.execute("pragma table_info(entry)")]
+    con.close()
+    assert "rotate_seed" not in left
+    cols, rows = full["entry"]
+    kept = [c for c in cols if c in left]
+    entry = (kept, [tuple(r[cols.index(c)] for c in kept) for r in rows])
+    assert dump() == {t: rows for t, rows in full.items() if t != "review_ack"} | {"entry": entry}
+    migrate.upgrade(db, snapshot=False)
+    assert dump() == full
+
+
 def test_the_pre_upgrade_snapshot_is_named_in_jst(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
     """快照名里的时间按 JST，和日常备份同一个钟。原来取服务器本地时区：Docker 默认 UTC，
     名字和备份差 9 小时，照名字挑升级前快照回退时容易挑错"""

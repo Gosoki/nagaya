@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
+import logging
 import threading
 import time
 
@@ -16,6 +18,8 @@ from app.models import Member
 from app.schemas import LoginIn, LoginOut, MemberOut
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+log = logging.getLogger("nagaya")
 
 # ---------------------------------------------------------------- 登录节流
 #
@@ -125,8 +129,35 @@ def _limiter() -> anyio.CapacityLimiter:
         return limiter
 
 
+_proxy_warned = False
+
+
+def _warn_untrusted_proxy(request: Request) -> None:
+    """前面有反代、却没告诉后端它的地址：看到的「来源」全是反代，登录节流就从「按机器」
+    退化成「按名字」，外面的人连错几次，本人在新手机上也会被挡。每个进程说一次。
+
+    认了反代的话 uvicorn 会把来源换成 X-Forwarded-For 里的那一个，所以「来源不在头里」
+    就是没认。只提示不自动信任：这个头谁都能写"""
+    global _proxy_warned
+    forwarded = ",".join(request.headers.getlist("x-forwarded-for"))
+    if _proxy_warned or not forwarded or request.client is None:
+        return
+    host = request.client.host
+    try:
+        near = ipaddress.ip_address(host).is_private        # 回环也算在里面
+    except ValueError:
+        return
+    if near and host not in [x.strip() for x in forwarded.split(",")]:
+        _proxy_warned = True
+        log.warning(
+            "请求是经反代 %s 转来的，但后端没认它：登录来源全被看成这一个地址，防猜密码的限次会连累本人。"
+            "把它加进 FORWARDED_ALLOW_IPS（见 README「HTTPS」）", host,
+        )
+
+
 @router.post("/login", response_model=LoginOut)
 async def login(body: LoginIn, request: Request, session: Session = Depends(get_session)) -> LoginOut:
+    _warn_untrusted_proxy(request)
     key = (request.client.host if request.client else "?", body.name.strip().lower())
     claim_try(key)   # 只拿一下 threading.Lock，不阻塞事件循环
     # 查库和 bcrypt 都在线程里跑（engine 是 check_same_thread=False；session 在几个线程间先后用，从不并发）。
@@ -145,3 +176,11 @@ async def login(body: LoginIn, request: Request, session: Session = Depends(get_
 @router.get("/me", response_model=MemberOut)
 def me(member: Member = Depends(current_member)) -> MemberOut:
     return to_member_out(member)
+
+
+@router.post("/renew", response_model=dict[str, str])
+def renew(member: Member = Depends(current_member)) -> dict[str, str]:
+    """拿还没过期的 token 换一张新的。90 天是给「不用了的设备」设的期限，
+    天天在用的人不该到点被踢；改过密码的旧 token 在 current_member 那儿就进不来。
+    旧的那张不作废，照样到它自己的期限"""
+    return {"token": make_token(member)}

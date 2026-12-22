@@ -41,6 +41,16 @@ def reject_nulls(fields: dict[str, Any], names: tuple[str, ...]) -> None:
         raise AppError("null_field", f"cannot be cleared: {nulled}", fields=", ".join(nulled))
 
 
+def refuse_stale(was: str | None, now: str, new: str) -> None:
+    """备忘那几格：手里的字是从 `was` 改起的，库里却已经不是它了 —— 别人这期间改过，不许盖。
+
+    带上现在的样子，前端把两份摆出来由人选。正好和要写的一样就放行：
+    上一次其实存上了、只是回话丢在路上。没带 `was` 的照旧直接写。
+    """
+    if was is not None and now not in (was, new):
+        raise AppError("text_changed", "changed by someone else meanwhile", status=409, now=now)
+
+
 def not_found(what: str) -> AppError:
     """找不到了。多半是别人刚删掉、或者手里这份列表旧了 —— 刷新一下再试。"""
     return AppError("not_found", f"{what} not found", status=404, what=what)

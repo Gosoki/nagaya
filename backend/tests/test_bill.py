@@ -1142,3 +1142,305 @@ def test_help_buy_matches_the_shared_fixture(case: dict) -> None:
         fixed_cost=case.get("fixed_cost", False),
     )
     assert got == case["expected"]
+
+
+# ------------------------------------------------ 代收的收入、按分类的小计
+
+
+def test_collected_income_is_its_own_column(session: Session, members) -> None:
+    """A 垫了 9,000、又代收 3,000 退款：原来合成「已垫付 6,000」，只代收没垫钱的人就成了「已垫付 -3,000」。"""
+    a, b, c = members
+    create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=9_000, payer_id=a.id)
+    for m in (a, b):
+        create_entry(session, actor_id=m.id, kind=EntryKind.income, on=SEP, amount=-3_000, payer_id=m.id)
+    bill = build_bill(session, None)
+    ids = [a.id, b.id, c.id]
+    assert [_rows(bill, ids, k) for k in ("paid", "collected", "owed", "closing")] == [
+        [9_000, 0, 0], [3_000, 3_000, 0], [1_000, 1_000, 1_000], [5_000, -4_000, -1_000]]
+
+
+def test_spending_groups_everything_but_fixed_costs_and_transfers(session: Session, members) -> None:
+    a, b, _ = members
+    food, rent = Category(name="伙食"), Category(name="房租", monthly=True)
+    session.add_all([food, rent])
+    session.commit()
+
+    def add(amount: int, cat: Category | None = None, kind: EntryKind = EntryKind.expense, **kw) -> None:
+        create_entry(session, actor_id=a.id, kind=kind, on=SEP, amount=amount, payer_id=a.id,
+                     category_id=cat.id if cat else None, **kw)
+
+    def spending(st: Statement | None = None) -> list[tuple]:
+        rows = build_bill(session, st)["spending"]
+        return [(r["key"], r["category_id"], r["total"], r["count"], r["prev_total"]) for r in rows]
+
+    for_b = {"member_ids": [b.id], "rule": {"mode": "ratio", "weights": {str(b.id): 1}}}
+    add(1_000, food)
+    add(500, food)
+    add(700)
+    add(120_000, rent)
+    add(2_000, food, **for_b)                               # 帮买：挂着分类也单独算
+    add(-9_999, food, EntryKind.income)                     # 收入：同上
+    add(-50_000, rent, EntryKind.income)                    # 挂在固定费上的押金退款：归固定费那块
+    add(300, kind=EntryKind.settlement, to_member_id=b.id)
+    first = [("help", None, 2_000, 1, None), ("c%d" % food.id, food.id, 1_500, 2, None),
+             ("none", None, 700, 1, None), ("income", None, 9_999, 1, None)]
+    assert spending() == first
+    s1 = cut_statement(session, actor_id=a.id)
+    assert spending() == [], "刚出完账，草稿是空的"
+
+    add(800, food)
+    add(-100, kind=EntryKind.income)
+    toys = Category(name="玩具")
+    session.add(toys)
+    session.commit()
+    add(60, toys)
+    second = [("c%d" % food.id, food.id, 800, 1, 1_500), ("c%d" % toys.id, toys.id, 60, 1, 0),
+              ("income", None, 100, 1, 9_999)]
+    assert spending() == second
+    s2 = cut_statement(session, actor_id=a.id)
+    add(5, food)
+    assert spending() == [("c%d" % food.id, food.id, 5, 1, 800)], "草稿比的是最近一张"
+    assert spending(s2) == second, "旧单比的是它前面那张，不是最新那张"
+    assert spending(s1) == first
+
+
+# ------------------------------------------------ 出账后改过、照新方案还清（已结清的判据）
+
+
+def _pay(session: Session, frm: int, to: int, amount: int):  # noqa: ANN202
+    return create_entry(session, actor_id=frm, kind=EntryKind.settlement, on=OCT, amount=amount,
+                        payer_id=frm, to_member_id=to)
+
+
+def _settled(session: Session, st: Statement) -> bool:
+    """详情和列表各算一遍，两边必须一样"""
+    from app.services.bill import list_settled
+
+    one = build_bill(session, st)["settled"]
+    assert list_settled(session, list(session.exec(select(Statement))))[st.id] is one
+    assert list_settled(session, [st])[st.id] is one, "只问一张也一样"
+    return one
+
+
+@pytest.mark.parametrize("simplify", [True, False])
+def test_paying_the_corrected_amount_settles_the_bill(session: Session, members, simplify: bool) -> None:
+    a, b, c = members
+    settings_svc.set_(session, "simplify_debts", simplify)
+    e = create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=30_000, payer_id=a.id)
+    st = cut_statement(session, actor_id=a.id)
+    update_entry(session, e, actor_id=a.id, version=e.version, fields={"amount_jpy": 18_000})
+    assert _settled(session, st) is False
+    _pay(session, b.id, a.id, 6_000)
+    _pay(session, c.id, a.id, 3_000)
+    assert _settled(session, st) is False, "C 只还了一半"
+    _pay(session, c.id, a.id, 3_000)
+    assert _settled(session, st) is True
+    bill = build_bill(session, st)
+    assert bill["settled_transfers"] == [False, False] and bill["settled_paid"] == [6_000, 6_000], \
+        "逐行仍照当初冻结的那份说"
+
+
+def test_correcting_a_transfer_that_was_in_the_draft_settles_the_bill(session: Session, members) -> None:
+    """B 出账前转了 10,000、手滑记成 1,000，出账后才补改：不用再记一笔转账，单子就该绿。"""
+    a, b, _ = members
+    only_b = {"member_ids": [b.id], "rule": {"mode": "ratio", "weights": {str(b.id): 1}}}
+    create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=10_000, payer_id=a.id, **only_b)
+    t = _pay(session, b.id, a.id, 1_000)
+    st = cut_statement(session, actor_id=a.id)
+    assert _settled(session, st) is False
+    update_entry(session, t, actor_id=b.id, version=t.version, fields={"amount_jpy": 10_000})
+    assert _settled(session, st) is True
+
+
+def test_a_chain_of_debts_paid_link_by_link_settles_the_bill(session: Session, members) -> None:
+    """1 欠 2、2 欠 3 各 10,000，出账后改成 6,000 / 8,000，大家按「谁垫的还谁」还：
+    「最少转账」那份说的是 1 直接给 3，光拿它比永远不绿。"""
+    one, two, three = members
+    settings_svc.set_(session, "simplify_debts", False)
+
+    def buy(payer: int, for_: int):  # noqa: ANN202
+        return create_entry(session, actor_id=payer, kind=EntryKind.expense, on=SEP, amount=10_000, payer_id=payer,
+                            member_ids=[for_], rule={"mode": "ratio", "weights": {str(for_): 1}})
+
+    x, y = buy(two.id, one.id), buy(three.id, two.id)
+    st = cut_statement(session, actor_id=one.id)
+    for e, amount in ((x, 6_000), (y, 8_000)):
+        update_entry(session, e, actor_id=one.id, version=e.version, fields={"amount_jpy": amount})
+    settings_svc.set_(session, "simplify_debts", True)      # 中途换了算法也不影响
+    _pay(session, one.id, two.id, 6_000)
+    assert _settled(session, st) is False
+    _pay(session, two.id, three.id, 8_000)
+    assert _settled(session, st) is True
+
+
+@pytest.mark.parametrize("simplify", [True, False])
+def test_random_edits_then_paying_the_live_plan_always_settles(session: Session, members, simplify: bool) -> None:
+    """随机记账、出一到两张、随机改 / 删，再照屏幕上「此刻」那份方案还清：最近那张必须判已结清；
+    只还一半绝不许判已结清。两种模式各 200 组，每组做完整个撤掉重来。
+
+    唯一放过的「一半」：改大之后，一半已经够付**当初冻结的**那份 —— 照当初发出去的单子付清了，就算结清。"""
+    import random
+
+    from app.models import AuditLog, Entry, EntryShare
+    from app.services.bill import list_settled, settlement_progress
+
+    rng = random.Random(8 if simplify else 9)
+    settings_svc.set_(session, "simplify_debts", simplify)
+    ids = [m.id for m in members]
+
+    def rule() -> dict:
+        w = {str(i): rng.choice([0, 1, 1, 2]) for i in ids}
+        w[str(rng.choice(ids))] = 1
+        return {"mode": "ratio", "weights": w}
+
+    def settled() -> bool:
+        one = settlement_progress(session, st)["settled"]
+        assert list_settled(session, [st])[st.id] is one
+        return one
+
+    halves = moved = 0
+    for _ in range(200):
+        made = []
+        for _ in range(rng.randint(1, 2)):
+            for _ in range(rng.randint(2, 5)):
+                payer, to = rng.sample(ids, 2)
+                if rng.random() < 0.25:
+                    made.append(create_entry(session, actor_id=payer, kind=EntryKind.settlement, on=SEP,
+                                             amount=rng.randint(1, 9_000), payer_id=payer, to_member_id=to))
+                else:
+                    made.append(create_entry(session, actor_id=payer, kind=EntryKind.expense, on=SEP,
+                                             amount=rng.randint(1, 40_000), payer_id=payer, rule=rule()))
+            st = cut_statement(session, actor_id=ids[0])
+        for e in rng.sample(made, rng.randint(1, len(made))):
+            if rng.random() < 0.2:
+                delete_entry(session, e, actor_id=ids[0])
+            else:
+                update_entry(session, e, actor_id=ids[0], version=e.version,
+                             fields={"amount_jpy": rng.randint(1, 40_000)},
+                             rule=rule() if e.kind == EntryKind.expense else None)
+        bill = build_bill(session, st)
+        live, frozen = bill["live_transfers"], bill["transfers"]
+        moved += live != frozen
+        rest = []
+        half: dict[tuple[int, int], int] = {}
+        for t in live:
+            half[t["from_id"], t["to_id"]] = part = t["amount"] // 2
+            if part:
+                _pay(session, t["from_id"], t["to_id"], part)
+            rest.append((t["from_id"], t["to_id"], t["amount"] - part))
+        as_sent = all(half.get((t["from_id"], t["to_id"]), 0) >= t["amount"] for t in frozen)
+        if live and not as_sent:
+            halves += 1
+            assert settled() is False, (frozen, live)
+        rng.shuffle(rest)
+        for frm, to, amount in rest:
+            _pay(session, frm, to, amount)
+        assert settled() is True, (frozen, live)
+        assert build_bill(session, None)["live_transfers"] == []
+
+        for table in (EntryShare, AuditLog, Entry, Statement):
+            session.exec(table.__table__.delete())
+        session.commit()
+        session.expunge_all()
+    assert halves > 120 and moved > 150, (halves, moved)
+
+
+def test_bill_and_list_cost_the_same_however_many_statements(session: Session, members) -> None:
+    """一张张旧单子都没结清、都被改过（最费的那种）：查询条数不许跟着账单数、账目数涨。"""
+    from sqlalchemy import event
+
+    from app.services.bill import list_settled
+
+    a, b, c = members
+    even = {"mode": "ratio", "weights": {str(m.id): 1 for m in members}}
+
+    def month() -> None:
+        for i in range(4):
+            e = create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=9_000 + i,
+                             payer_id=a.id, rule=even)
+        cut_statement(session, actor_id=a.id)
+        update_entry(session, e, actor_id=a.id, version=e.version, fields={"amount_jpy": 6_000})
+        for i in range(4):                                  # 草稿里也有被别人改过分法的
+            e = create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=3_000,
+                             payer_id=a.id, rule=even)
+            update_entry(session, e, actor_id=b.id, version=e.version, fields={},
+                         rule=even | {"adjustments": {str(b.id): -600}})
+
+    def queries() -> tuple[int, int]:
+        seen: list[str] = []
+        bind = session.get_bind()
+
+        def count(conn, cursor, statement, *args):  # noqa: ANN001, ARG001
+            seen.append(statement)
+
+        event.listen(bind, "before_cursor_execute", count)
+        try:
+            session.expire_all()
+            bill = build_bill(session, None, viewer_id=c.id)
+            n = len(seen)
+            sts = list(session.exec(select(Statement)))
+            list_settled(session, sts)
+        finally:
+            event.remove(bind, "before_cursor_execute", count)
+        assert len(bill["review"]["share_edits"]) == 4 and bill["spending"][0]["prev_total"]
+        return n, len(seen) - n
+
+    month()
+    month()
+    few = queries()
+    for _ in range(6):
+        month()
+    assert queries() == few
+
+
+def test_the_bill_reads_one_moment_even_while_someone_is_saving(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """账单读到一半，别的手机存进来一笔：这次请求照旧看原来那一刻，下一次才看见新的。
+
+    原来每条 SELECT 各看各的最新状态，读完账目、还没读分摊时金额被改了，
+    就算出一本不平的账，GET /api/bill 直接 500。
+    要跑在真文件库上（WAL、一请求一条连接）：client 夹具是所有请求共用一条内存连接
+    """
+    from fastapi.testclient import TestClient
+    from sqlmodel import SQLModel, create_engine
+
+    from app.auth import make_token
+    from app.db import get_session
+    from app.main import app
+    from app.models import Entry, Member
+    from app.services import bill as bill_svc
+    from app.services.settings import seed_settings
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'live.db'}", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as s:
+        seed_settings(s)
+        for i, name in enumerate("abc"):
+            s.add(Member(name=name, display_name=name.upper(), display_order=i, joined_on=dt.date(2026, 1, 1)))
+        s.commit()
+        me = s.exec(select(Member).order_by(Member.id)).first()
+        entry = create_entry(s, actor_id=me.id, kind=EntryKind.expense, on=SEP, amount=3_000, payer_id=me.id)
+        entry_id, headers = entry.id, {"Authorization": f"Bearer {make_token(me)}"}
+
+    def per_request():  # noqa: ANN202
+        with Session(engine) as s:
+            yield s
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, per_request)
+    real, saved = bill_svc._shares_of, []
+
+    def someone_saves_first(session, ids):  # noqa: ANN001, ANN202
+        if not saved:
+            saved.append(True)
+            with Session(engine) as other:
+                e = other.get(Entry, entry_id)
+                update_entry(other, e, actor_id=1, version=e.version, fields={"amount_jpy": 9_000})
+        return real(session, ids)
+
+    monkeypatch.setattr(bill_svc, "_shares_of", someone_saves_first)
+    http = TestClient(app, raise_server_exceptions=False)
+    first, second = (http.get("/api/bill", headers=headers) for _ in range(2))
+    engine.dispose()
+
+    assert saved and first.status_code == 200, first.text
+    assert first.json()["total_expense"] == 3_000
+    assert second.json()["total_expense"] == 9_000

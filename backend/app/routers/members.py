@@ -95,7 +95,7 @@ def _check_color(color: str | None) -> None:
     原来什么都收：900KB 的字符串能存进去（之后每次拉成员列表都带着、每次改都整段进审计），
     `url(https://…)` 会进头像的 background，每个人打开 App 都去请求外面的地址。界面上只能从色板挑
     """
-    if color is not None and not COLOR_RE.match(color):
+    if color is not None and not COLOR_RE.fullmatch(color):
         raise AppError("bad_color", "color must be #rrggbb", field="color")
 
 
@@ -141,8 +141,10 @@ def update_member(
         )
     if body.password is not None and len(body.password) < MIN_PASSWORD_LEN:
         raise AppError("password_too_short", "password too short", min=MIN_PASSWORD_LEN)
-    if body.password is not None and member.password_hash:
+    renaming = body.name is not None and body.name != member.name
+    if (body.password is not None or renaming) and member.password_hash:
         # 已经设过密码的，得先报出旧的。手机搁桌上没锁屏，别人顺手就能改掉。
+        # 改登录名同理：名字被人换了，本人一样登不进来。原样发回来的不算改
         # **和登录一样节流**：不节流的话，拿到 token 的人（局域网 http 下它是明文）
         # 可以对着这里无限猜旧密码，猜中就改掉、把本人锁在门外
         key = (request.client.host if request.client else "?", f"pw:{member.id}")

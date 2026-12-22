@@ -9,9 +9,9 @@ from app.auth import current_member
 from app.core.rules import RuleError
 from app.core.split import SplitError, try_default_rule
 from app.db import get_session
-from app.errors import AppError, not_found, reject_nulls
+from app.errors import AppError, not_found, refuse_stale, reject_nulls
 from app.models import Category, Member, today_jst
-from app.schemas import CategoryIn, CategoryOut
+from app.schemas import CategoryIn, CategoryOut, CategoryPatch
 from app.services import audit
 from app.services.ledger import active_members
 
@@ -41,9 +41,9 @@ def _check(session: Session, body: CategoryIn, *, me: int | None = None) -> None
         value = getattr(body, field)
         if isinstance(value, str) and len(value) > limit:
             raise AppError("text_too_long", f"category {field} too long", field=field, limit=limit)
-    if body.icon is not None and not ICON_RE.match(body.icon):
+    if body.icon is not None and not ICON_RE.fullmatch(body.icon):
         raise AppError("bad_icon", "icon must be a material icon name", field="icon")
-    if body.color is not None and not COLOR_RE.match(body.color):
+    if body.color is not None and not COLOR_RE.fullmatch(body.color):
         raise AppError("bad_color", "color must be #rrggbb", field="color")
     if body.default_payer_id is not None and session.get(Member, body.default_payer_id) is None:
         raise AppError("not_found", "member not found", what="member", member_id=body.default_payer_id)
@@ -103,7 +103,7 @@ def create_category(
 @router.patch("/{category_id}", response_model=CategoryOut)
 def update_category(
     category_id: int,
-    body: CategoryIn,
+    body: CategoryPatch,
     session: Session = Depends(get_session),
     me: Member = Depends(current_member),
 ):
@@ -121,7 +121,7 @@ def update_category(
         _refuse_clash(session, row.name, category_id)
     # default_rule_json / default_payer_id 要能被显式清空（None 在这里是「清掉」的意思），
     # 其余几个是 NOT NULL —— 传 null 进来得当场挡掉，不然要等 commit 才炸成 500
-    data = body.model_dump(exclude_unset=True)
+    data = body.model_dump(exclude_unset=True, exclude={"was"})
     reject_nulls(data, ("name", "icon", "color", "monthly", "display_order",
                         "archived", "same_as_last", "note"))
     # **固定费 / 日常是建分类那一刻定下的，之后不许改。** 已出的账单上「本期固定费」
@@ -130,6 +130,8 @@ def update_category(
     # 真要换，建一个新分类、把旧的归档
     if "monthly" in data and data["monthly"] != row.monthly:
         raise AppError("monthly_immutable", "category monthly flag cannot change", status=409)
+    if "note" in data:
+        refuse_stale(body.was, row.note, data["note"])
     before = row.model_copy()
     for key, value in data.items():
         setattr(row, key, value)

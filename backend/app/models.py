@@ -232,6 +232,20 @@ class MemberPref(SQLModel, table=True):
     updated_at: dt.datetime = Field(default_factory=now_utc)
 
 
+class ReviewAck(SQLModel, table=True):
+    """草稿账单「待核对」里点过「没问题」的那几条，全屋共享：一个人看过，三个人都不再列。
+
+    key 里带着账目的 version（见 services/review.py）：那笔账一改 key 就变，旧的确认自然作废、
+    重新列出来。出过账、改过之后用不上的行就留着 —— 一期几条，不值得写清理。
+    """
+
+    __tablename__ = "review_ack"
+
+    key: str = Field(primary_key=True)
+    member_id: int = Field(foreign_key="member.id")
+    at: dt.datetime = Field(default_factory=now_utc)
+
+
 class AppIcon(SQLModel, table=True):
     """这屋自己的 App 图标（主屏那个、页签那个小的）。只有一行，id 恒为 1。
 
@@ -326,6 +340,8 @@ class Entry(SQLModel, table=True):
         sa_column=Column(JSON),
         description="原始规则，为了编辑时能把界面还原回去。真正的钱以 entry_share 为准",
     )
+    #: 「逐笔轮转」时这一笔从谁轮起（core/rotate）。None ＝ 除得尽、不轮转，或者加这一列之前记的
+    rotate_seed: Optional[int] = Field(default=None)
     note: str = ""
 
     created_by: Optional[int] = Field(default=None, foreign_key="member.id")
@@ -344,6 +360,11 @@ class Entry(SQLModel, table=True):
     # 有这个索引就拿它开路 —— 于是「最近 500 笔」要先把整本账按它扫一遍再排序
     # （5 年规模 9.6ms → 去掉之后走日期索引 0.7ms）。ANALYZE 也救不回来（实测）
     deleted_at: Optional[dt.datetime] = Field(default=None, description="软删，进回收站")
+
+    @property
+    def rotation(self) -> int:
+        """算分摊时实际用的轮转种子。没存的照老办法用序号 —— 换个算法，老账改个备注就会挪 1 円"""
+        return self.rotate_seed if self.rotate_seed is not None else (self.id or 0)
 
 
 class EntryShare(SQLModel, table=True):

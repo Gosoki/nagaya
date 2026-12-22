@@ -1,15 +1,18 @@
-"""草稿账单上要人看一眼的几样 —— **只标出来，不替人做决定**。
+"""草稿账单上要人看一眼的几样（界面上叫「待核对」）—— **只标出来，不替人做决定**。
 
   * membership_gaps：一笔账的参与人和那天谁在籍对不上（事后补标了搬走日 / 入住日）
   * possible_duplicates：两台手机各记了一遍同一张小票、同一笔转账
   * outliers：一笔日常支出比这个分类平时大得离谱（多打一个 0、把房租记进「其他」）
+  * share_edits：别人改了一笔账的分法，让**看的这个人**多担了钱（只给他自己看）
 
-三样都是**弱证据**：搬走的人可能真吃到了那天、同一天真买了两件 ¥798、真买了一台冰箱。
+前三样都是**弱证据**：搬走的人可能真吃到了那天、同一天真买了两件 ¥798、真买了一台冰箱。
 所以只挂签、写「请核对」，不改钱、不拦出账、不自动合并或删除 ——
 看错了的代价是多看一眼，做错了的代价是记错钱。
 
-都**只看草稿**：出账之后标记自然消失。那样就不需要「这不是重复」之类的已读状态
-（那得加列），挂错的签最多挂到下次出账。
+都**只看草稿**：出账之后标记自然消失。可草稿一挂就是一个月，看过一眼的签还天天列着，
+人很快就不看这一块了 —— 所以每条都能点「没问题」收走，全屋共享（review_ack 表）。
+认的是每条自带的 key，里面有账目的 version：那笔账一改，key 就变，重新列出来。
+出账之后那些确认就没用了，留在表里不清（一期几条）。
 依赖方向是 bill → review，这里不许 import bill（会成环）。
 """
 
@@ -18,11 +21,13 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
+from sqlalchemy import JSON, func, insert, type_coerce
 from sqlmodel import Session, select
 
-from app.models import Entry, EntryKind, Member
+from app.core.split import split
+from app.models import AuditLog, Entry, EntryKind, Member, ReviewAck, now_utc
 from app.services import settings as settings_svc
-from app.services.ledger import ratio_label
+from app.services.ledger import ratio_label, split_shape
 
 
 def draft_review(
@@ -32,10 +37,12 @@ def draft_review(
     members: list[Member],
     fixed: set[int],
     help_for: dict[int, int],
-) -> dict[str, Any]:
-    """草稿账单上的那三样。entries / shares 是 build_bill 手里现成的，别再查一遍。
+    viewer_id: int | None,
+) -> dict[str, list[dict[str, Any]]]:
+    """草稿账单上的那几样，点过「没问题」的也在内（收走是 drop_acked 的事）。entries / shares 是 build_bill 手里现成的，别再查一遍。
 
-    fixed：固定费分类（含归档的）；help_for：认作帮买的那几笔 → 帮谁买的（bill.help_buy_for）。
+    fixed：固定费分类（含归档的）；help_for：认作帮买的那几笔 → 帮谁买的（bill.help_buy_for）；
+    viewer_id：谁在看，share_edits 只给当事人（None ＝ 不给）。
     """
     return {
         "membership_gaps": membership_gaps(entries, shares, members, fixed, set(help_for)),
@@ -43,7 +50,34 @@ def draft_review(
             entries, fixed, int(settings_svc.get(session, "duplicate_window_days") or 0), help_for
         ),
         "outliers": outliers(session, entries, fixed),
+        "share_edits": share_edits(session, entries, shares, members, viewer_id),
     }
+
+
+def keys_of(found: dict[str, list[dict[str, Any]]]) -> set[str]:
+    return {row["key"] for rows in found.values() for row in rows}
+
+
+def drop_acked(session: Session, found: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+    """去掉有人点过「没问题」的那几条"""
+    keys = keys_of(found)
+    if not keys:
+        return found
+    seen = set(session.exec(select(ReviewAck.key).where(ReviewAck.key.in_(keys))))
+    return {kind: [row for row in rows if row["key"] not in seen] for kind, rows in found.items()}
+
+
+def ack(session: Session, key: str, member_id: int) -> None:
+    # OR IGNORE：两台手机同时点同一条，后到的那下不该撞主键变成 500
+    session.execute(insert(ReviewAck).prefix_with("OR IGNORE").values(key=key, member_id=member_id, at=now_utc()))
+    session.commit()
+
+
+def unack(session: Session, key: str) -> None:
+    row = session.get(ReviewAck, key)
+    if row is not None:
+        session.delete(row)
+        session.commit()
 
 
 def membership_gaps(
@@ -81,17 +115,20 @@ def membership_gaps(
         for m in members:
             if m.id in mine:
                 if mine[m.id] and not m.is_active(e.date):
-                    gaps.append({"entry_id": e.id, "member_id": m.id,
-                                 "type": "left_but_charged", "share": mine[m.id]})
+                    gaps.append(_gap(e, m, "left_but_charged", mine[m.id]))
             elif m.is_active(e.date):
-                gaps.append({"entry_id": e.id, "member_id": m.id,
-                             "type": "joined_not_charged", "share": 0})
+                gaps.append(_gap(e, m, "joined_not_charged", 0))
     return gaps
+
+
+def _gap(e: Entry, m: Member, kind: str, share: int) -> dict[str, Any]:
+    return {"key": f"gap:{e.id}:v{e.version}:{m.id}:{kind}",
+            "entry_id": e.id, "member_id": m.id, "type": kind, "share": share}
 
 
 def possible_duplicates(
     entries: list[Entry], fixed: set[int], window: int, help_for: dict[int, int] | None = None
-) -> list[dict[str, int]]:
+) -> list[dict[str, Any]]:
     """疑似记了两遍的那几对（a < b，按 entry id）。window：日期最多差几天，0 ＝ 不查。
 
       * 支出：同一分类、同金额，**不看谁付的** —— 设了默认垫付人的话两台手机默认的是
@@ -117,12 +154,13 @@ def possible_duplicates(
         else:
             continue
         groups.setdefault(key, []).append(e)
-    pairs: list[dict[str, int]] = []
+    pairs: list[dict[str, Any]] = []
     for group in groups.values():
         for i, x in enumerate(group):
             for y in group[i + 1:]:
                 if abs((x.date - y.date).days) <= window:
-                    pairs.append({"a": min(x.id, y.id), "b": max(x.id, y.id)})
+                    a, b = sorted((x, y), key=lambda e: e.id)
+                    pairs.append({"key": f"dup:{a.id}:v{a.version}:{b.id}:v{b.version}", "a": a.id, "b": b.id})
     return sorted(pairs, key=lambda p: (p["a"], p["b"]))
 
 
@@ -182,5 +220,65 @@ def outliers(session: Session, entries: list[Entry], fixed: set[int]) -> list[di
         median2 = sample[n // 2] * 2 if n % 2 else sample[n // 2 - 1] + sample[n // 2]
         twice = e.amount_jpy * 2
         if twice >= limit * median2:
-            out.append({"entry_id": e.id, "median": median2 // 2, "ratio": ratio_label(twice, median2)})
+            out.append({"key": f"outlier:{e.id}:v{e.version}", "entry_id": e.id, "median": median2 // 2, "ratio": ratio_label(twice, median2)})
+    return out
+
+
+def share_edits(
+    session: Session,
+    entries: list[Entry],
+    shares: dict[int, dict[int, int]],
+    members: list[Member],
+    viewer_id: int | None,
+) -> list[dict[str, Any]]:
+    """别人改了分法、让 viewer 多担了的那几笔：每笔一条，before / after 是他那一份的円。
+
+    改分法本身没有任何提示：草稿里的账谁都能改，当事人只会在月底看到一个对不上的总数。
+    拿**他最后认可的**规则（他自己最近一次改成的，没改过就是建账时的）套在**现在**的金额上，
+    和他现在的份额比 —— 只改了金额的不报，改了又改回的也不报。不能一律从建账时比：他自己加到 7,000、
+    别人后来帮他减到 6,800，会说成是那个人让他多担了。多担不到 share_edit_min_yen 円的不报。
+    """
+    floor = int(settings_svc.get(session, "share_edit_min_yen") or 0)
+    todo = {e.id: e for e in entries if e.kind != EntryKind.settlement}
+    if viewer_id is None or floor <= 0 or not todo:
+        return []
+    # 只抠出规则那一段：整条快照反序列化的话，一张草稿几百条审计都要解析一遍
+    rule_in = lambda col: type_coerce(func.json_extract(col, "$.split_rule_json"), JSON)  # noqa: E731
+    first: dict[int, dict[str, Any]] = {}
+    last: dict[int, tuple[int | None, dt.datetime]] = {}     # 从那以后别人最后一次改分法：谁、什么时候
+    for eid, who, at, was, now in session.exec(
+        select(AuditLog.target_id, AuditLog.member_id, AuditLog.at,
+               rule_in(AuditLog.before_json), rule_in(AuditLog.after_json))
+        .where(
+            AuditLog.target_table == "entry",
+            AuditLog.target_id.in_(todo),
+            AuditLog.action.in_(["create", "update"]),
+        )
+        .order_by(AuditLog.id)
+    ):
+        if was is None:
+            first[eid] = now
+        elif split_shape(was) == split_shape(now):
+            continue
+        elif who == viewer_id:
+            first[eid] = now
+            last.pop(eid, None)
+        else:
+            last[eid] = (who, at)
+
+    out: list[dict[str, Any]] = []
+    for eid, (who, at) in last.items():
+        e, rule = todo[eid], first.get(eid)
+        if who is None or rule is None or split_shape(rule) == split_shape(e.split_rule_json):
+            continue
+        named = rule.get("exact") if rule.get("mode") == "exact" else rule.get("weights")
+        try:
+            before = split(rule, e.amount_jpy, order=[str(m.id) for m in members if str(m.id) in (named or {})],
+                           payer=str(e.payer_id), rotate_seed=e.rotation).get(str(viewer_id), 0)
+        except ValueError:
+            continue                 # 原来是定额、后来连金额也改了：旧分法套不上现在的金额，没法比
+        after = shares.get(eid, {}).get(viewer_id, 0)
+        if after - before >= floor:
+            out.append({"key": f"split:{eid}:v{e.version}:{viewer_id}", "entry_id": eid,
+                        "by": who, "at": at.isoformat(), "before": before, "after": after})
     return out

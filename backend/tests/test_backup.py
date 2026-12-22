@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.models import JST, Category, EntryKind, Member
 from app.services import backup as backup_svc
@@ -182,6 +182,7 @@ def test_a_quote_in_the_path_is_not_a_syntax_error(session: Session, tmp_path: P
 
 def test_status_is_probed_not_remembered(session: Session, bk: Path) -> None:
     """状态每次现场探。存一条「上次成功」的结论会过期：目录早被删了，它还说一切正常。"""
+    bk.mkdir()
     st = backup_svc.status(session)
     assert st["error"] is None and st["count"] == 0 and st["last_at"] is None
 
@@ -667,6 +668,7 @@ def test_alert_lights_up_only_when_something_is_wrong(
     红点常亮的话，到真出事那天没人当回事。"""
     get = lambda: client.get("/api/backup/alert", headers=auth).json()["alert"]  # noqa: E731
     settings_svc.set_(session, "backup_every_hours", 24)
+    (tmp_path / "backups").mkdir()
     assert get() is None, "一份都还没有、也没报错：不是警报"
 
     made = Path(backup_svc.run(session)["path"])
@@ -829,3 +831,275 @@ def test_restore_says_what_it_will_throw_away(tmp_path: Path) -> None:
     assert done.returncode == 0, done.stderr
     assert "不是同一本" in done.stdout
     assert "会没有" not in done.stdout
+
+
+# ---------------------------------------------------------------- 轮转：别把好的转掉
+
+NOON = dt.datetime(2026, 12, 20, 12, 0, tzinfo=JST)
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch):
+    """把备份模块看到的「现在」钉住（默认 12-20 中午），返回一个能拨它的函数"""
+    from types import SimpleNamespace
+
+    now = [NOON]
+
+    class Fake(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ANN001, ANN206
+            return now[0].astimezone(tz)
+
+    monkeypatch.setattr(backup_svc, "dt", SimpleNamespace(**{**vars(dt), "datetime": Fake}))
+    return lambda t: now.__setitem__(0, t)
+
+
+def _ours(folder: Path) -> list[str]:
+    return sorted(p.name for p in folder.iterdir() if backup_svc.NAME_RE.match(p.name))
+
+
+def _name(at: dt.datetime) -> str:
+    return at.strftime(backup_svc.NAME_FMT)
+
+
+def _daily(session: Session, folder: Path, clock, days: range) -> list[str]:  # noqa: ANN001
+    """`days` 天前每天一份。内容就是现在这本账的真备份，只是改了名字"""
+    import shutil
+
+    clock(NOON - dt.timedelta(days=max(days)))
+    first = Path(backup_svc.run(session)["path"])
+    names = [_name(NOON - dt.timedelta(days=d)) for d in days]
+    for n in names:
+        if n != first.name:
+            shutil.copy2(first, folder / n)
+    clock(NOON)
+    return sorted(names)
+
+
+def test_clicking_backup_forty_times_keeps_the_past_month(session: Session, bk: Path, clock) -> None:
+    """原来只数份数：连点 40 次「立即备份」，前面一个月每天那份就全被挤掉了"""
+    settings_svc.set_(session, "backup_keep", 30)
+    past = _daily(session, bk, clock, range(1, 30))
+    for _ in range(40):
+        last = backup_svc.run(session)["name"]
+    left = _ours(bk)
+    assert set(past) <= set(left), f"少了 {sorted(set(past) - set(left))}"
+    today = [n for n in left if n.startswith("nagaya-20261220-")]
+    assert len(today) == 30 and today[-1] == last, "今天点出来的也有上限，留的是最新的"
+
+
+def test_a_two_month_gap_does_not_wipe_the_old_backups(session: Session, bk: Path, clock) -> None:
+    """服务停了 60 天再开：数的是「有备份的日子」不是日历。新的一天顶掉最老的一天，一次只少一份"""
+    settings_svc.set_(session, "backup_keep", 30)
+    old = _daily(session, bk, clock, range(60, 90))
+    assert len(_ours(bk)) == 30
+    made = backup_svc.run(session)
+    assert made["pruned"] == [old[0]] and made["kept_lost"] is None
+    assert _ours(bk) == [*old[1:], made["name"]]
+
+
+def test_days_are_counted_in_japan_time(session: Session, bk: Path, clock) -> None:
+    """同一天只留最新那份；凌晨 0 点半的算新的一天，哪怕 UTC 那边还是同一天"""
+    settings_svc.set_(session, "backup_keep", 3)
+    day = dt.datetime(2026, 12, 10, tzinfo=JST)
+    made = {}
+    for label, at in (("早", day.replace(hour=9)), ("晚", day.replace(hour=23, minute=50)),
+                      ("次日", day + dt.timedelta(days=1, minutes=30)), ("后来", NOON)):
+        clock(at)
+        made[label] = backup_svc.run(session)["name"]
+    assert _ours(bk) == [made["晚"], made["次日"], made["后来"]]
+
+
+def test_swapping_in_an_older_ledger_keeps_the_last_complete_backup(
+    tmp_path: Path, clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """换回一份旧库、备份照跑：完整的那几份会一天天轮到头。最后那份完整的必须一直留着。
+
+    换库之后接着记的账会用掉同样的编号 —— 只比 id 的话 id 全都对得上，看不出丢了东西"""
+    import shutil
+
+    data, s = _file_ledger(tmp_path)
+    bk = tmp_path / "bk"
+    settings_svc.set_(s, "backup_keep", 3)
+    who = s.exec(select(Member)).one().id
+
+    def spend(session: Session, title: str) -> None:
+        ledger.create_entry(session, actor_id=who, kind=EntryKind.expense, on=dt.date(2026, 12, 1),
+                            amount=100, payer_id=who, title=title)
+
+    spend(s, "一直都在")
+    s.close()
+    shutil.copy2(data / "nagaya.db", tmp_path / "old.db")
+    with Session(s.get_bind()) as full:
+        spend(full, "换库之后就没了")
+        for d in (3, 2, 1):
+            clock(NOON - dt.timedelta(days=d))
+            complete = backup_svc.run(full)
+            assert complete["kept_lost"] is None
+
+    shutil.copy2(tmp_path / "old.db", data / "nagaya.db")          # 换回旧的
+    said: list[str] = []
+    monkeypatch.setattr(backup_svc.log, "warning", lambda msg, *a: said.append(msg % a))
+    with Session(s.get_bind()) as swapped:
+        time.sleep(0.01)
+        spend(swapped, "占了同一个编号")
+        for d in range(0, 40):
+            clock(NOON + dt.timedelta(days=d))
+            made = backup_svc.run(swapped)
+        assert made["kept_lost"] == complete["name"]
+    left = _ours(bk)
+    assert left[0] == complete["name"] and len(left) == 4, "只多留一份，不是从此不轮转"
+    assert any(complete["name"] in m for m in said), "日志里要点名"
+    con = sqlite3.connect(bk / complete["name"])
+    assert con.execute("select count(*) from entry where title = '换库之后就没了'").fetchone()[0] == 1
+    con.close()
+
+
+def test_a_backup_that_can_never_be_compared_still_rotates(session: Session, bk: Path, clock) -> None:
+    """坏文件、没有 entry 表的老格式：再等多少轮也比不了。留着的话它们永远删不掉，每次备份还各写一条警告"""
+    past = _daily(session, bk, clock, range(1, 6))               # keep=3：今天这份之后，最旧的三天该走
+    (bk / past[2]).write_bytes(b"not a database at all")
+    con = sqlite3.connect(bk / past[1])
+    con.execute("PRAGMA foreign_keys=OFF")
+    con.execute("alter table entry rename to entry_v0")
+    con.commit()
+    con.close()
+    made = backup_svc.run(session)
+    assert made["pruned"] == [past[2], past[1], past[0]] and made["kept_lost"] is None
+    assert _ours(bk) == [*past[3:], made["name"]]
+
+
+def test_a_backup_that_cannot_be_read_right_now_is_left_alone(
+    session: Session, bk: Path, clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """被锁、盘一时读不了：不知道里面有什么，这一轮不删它 —— 但不拖累更旧的，这次备份也照样算做成"""
+    past = _daily(session, bk, clock, range(1, 5))
+    real = backup_svc._has_lost_entries
+
+    def busy(old: Path, new: Path) -> bool:
+        if old.name == past[1]:
+            raise sqlite3.OperationalError("database is locked")
+        return real(old, new)
+
+    monkeypatch.setattr(backup_svc, "_has_lost_entries", busy)
+    made = backup_svc.run(session)
+    assert made["pruned"] == [past[0]]
+    assert past[1] in _ours(bk)
+
+
+def test_rows_that_come_and_go_do_not_fail_a_backup(tmp_path: Path) -> None:
+    """备份那几十毫秒里有人点了「没问题」又撤销：前后两次条数都是 0、备份里是 1 ——
+    原来报成「备份损坏」，刚做好的那份也被扔掉。账目照样卡得死死的"""
+    path = tmp_path / "made.db"
+    con = sqlite3.connect(path)
+    con.executescript("create table review_ack (key); insert into review_ack values ('x'); create table entry (id)")
+    con.close()
+    backup_svc._verify(path, {"review_ack": 0, "entry": 0}, {"review_ack": 0, "entry": 0})
+    with pytest.raises(backup_svc.BackupError):
+        backup_svc._verify(path, {"review_ack": 0, "entry": 1}, {"review_ack": 0, "entry": 1})
+
+
+# ---------------------------------------------------------------- 一直没做成 / 看状态不动盘
+
+
+def test_a_backup_that_never_succeeded_is_not_shown_as_simply_missing(
+    session: Session, bk: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """一份都没有、目录又探得通：原来只说「还没有备份」，没人知道它每小时都在失败"""
+    bk.mkdir()
+    monkeypatch.setattr(backup_svc, "_last_failure", None)
+    real = backup_svc._fsync_file
+    monkeypatch.setattr(backup_svc, "_fsync_file", lambda p: (_ for _ in ()).throw(OSError("I/O error")))
+    with pytest.raises(backup_svc.BackupError):
+        backup_svc.run(session)
+    assert backup_svc.status(session)["error"] == "backup_failed"
+    assert backup_svc.alert(session) == "backup_failed"
+
+    other = bk.with_name("other")
+    other.mkdir()
+    settings_svc.set_(session, "backup_path", str(other))
+    assert backup_svc.status(session)["error"] is None, "换了目录，上一个目录的失败不算数"
+    settings_svc.set_(session, "backup_path", str(bk))
+
+    monkeypatch.setattr(backup_svc, "_fsync_file", real)
+    made = backup_svc.run(session)
+    assert backup_svc.status(session)["error"] is None
+    Path(made["path"]).unlink()
+    assert backup_svc.status(session)["error"] is None, "做成过一次就清空"
+
+
+def test_an_empty_ledger_is_not_remembered_as_a_failure(session: Session, tmp_path: Path, monkeypatch) -> None:
+    """全新安装、还没建账号：不备份是对的，不该亮红点"""
+    monkeypatch.setattr(backup_svc, "_last_failure", None)
+    with pytest.raises(backup_svc.BackupError) as e:
+        backup_svc.run(session)
+    assert e.value.code == "backup_empty_source"
+    assert backup_svc.status(session)["error"] is None
+
+
+def test_looking_at_the_status_never_creates_a_directory(session: Session, tmp_path: Path, monkeypatch) -> None:
+    """默认目录还没建 ＝ 还没备过，不是出错；自己指的目录不在 ＝ 盘没挂上。两种都不许看一眼就建出来"""
+    monkeypatch.setattr(backup_svc, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(backup_svc, "_last_failure", None)
+    settings_svc.set_(session, "backup_path", "./backups")
+    st = backup_svc.status(session)
+    assert st["error"] is None and st["count"] == 0 and st["custom_path"] is False
+    settings_svc.set_(session, "backup_path", str(tmp_path / "nas"))
+    assert backup_svc.status(session)["error"] == "backup_dir_missing"
+    assert list(tmp_path.iterdir()) == []
+
+
+# ---------------------------------------------------------------- tools.backup_dir
+
+
+def test_the_backup_dir_tool_tries_before_it_saves(tmp_path: Path) -> None:
+    data, bk, run = _seeded(tmp_path)
+
+    def saved() -> str:
+        import json
+        con = sqlite3.connect(f"file:{data / 'nagaya.db'}?mode=ro", uri=True)
+        try:
+            return json.loads(con.execute("select value_json from setting where key='backup_path'").fetchone()[0])
+        finally:
+            con.close()
+
+    tool = lambda *a: run("-m", "tools.backup_dir", *a)  # noqa: E731
+    r = tool()
+    assert (r.returncode, r.stdout) == (0, f"OK\t{bk.resolve()}\n"), r.stderr
+
+    web = Path(__file__).resolve().parents[2] / "frontend" / "public" / "bk"
+    for bad in (str(tmp_path / "没插的盘" / "bk"), str(web), "/etc/nagaya", "/dev/null/x"):
+        r = tool(bad)
+        assert r.returncode == 2 and r.stdout.startswith(f"BAD\t{bad}\t"), (bad, r.stdout, r.stderr)
+        assert saved() == str(bk), f"{bad} 用不了就不许存"
+    assert not web.exists() and not (tmp_path / "没插的盘").exists()
+
+    r = tool(str(tmp_path / "new"))
+    assert r.returncode == 0 and saved() == str((tmp_path / "new").resolve())
+    assert oct((tmp_path / "new").stat().st_mode)[-3:] == "700"
+
+
+def test_the_backup_dir_tool_does_not_conjure_up_a_ledger(tmp_path: Path) -> None:
+    import subprocess
+    import sys as _sys
+
+    env = {**os.environ, "NAGAYA_DB": str(tmp_path / "nagaya.db")}
+    r = subprocess.run([_sys.executable, "-m", "tools.backup_dir"], env=env, capture_output=True, text=True,
+                       cwd=Path(__file__).resolve().parents[1])
+    assert r.returncode == 1 and "账本不在" in r.stderr
+    assert not (tmp_path / "nagaya.db").exists()
+
+
+def test_a_subfolder_of_the_default_is_not_reported_missing(
+    session: Session, members, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """网页上能改成 ./backups/子目录，做备份时会自己建它：刚存完就报红「路径不在」是假警报。
+    上一级也不在的那种真的建不出来，照报"""
+    monkeypatch.setattr(backup_svc, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(backup_svc, "_last_failure", None)
+    (tmp_path / "backups").mkdir()
+    settings_svc.set_(session, "backup_path", "./backups/phone")
+    assert backup_svc.status(session)["error"] is None
+    assert not (tmp_path / "backups/phone").exists(), "看一眼状态不许在盘上建东西"
+    settings_svc.set_(session, "backup_path", "./backups/a/b")
+    assert backup_svc.status(session)["error"] == "backup_dir_missing"

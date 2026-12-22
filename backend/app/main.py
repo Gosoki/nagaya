@@ -45,6 +45,20 @@ if not log.handlers:
     log.setLevel(logging.INFO)
     log.propagate = False
 
+
+def _not_health_check(record: logging.LogRecord) -> bool:
+    """探活成功的那一行不进访问日志：Docker 每 30 秒一次，一天近三千行，把真有人用的那几行淹掉。
+    失败的照记。args 是 uvicorn 的 (来源, 方法, 路径, 协议版本, 状态码)；哪天格式变了，一律放行"""
+    try:
+        _, _, path, _, status = record.args
+        return not (path.split("?")[0] == "/api/health" and status == 200)
+    except (TypeError, ValueError, AttributeError):
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_not_health_check)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()

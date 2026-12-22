@@ -7,11 +7,11 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlmodel import Session, select
 
 from app.auth import current_member
-from app.db import get_session
+from app.db import get_session, get_snapshot
 from app.errors import AppError, not_found
 from app.models import Category, Entry, EntryShare, Member, RequestKey, Statement
-from app.schemas import EntryIn, EntryOut, EntryPatch
-from app.services import ledger
+from app.schemas import EntryHistoryItem, EntryIn, EntryOut, EntryPatch
+from app.services import audit, ledger
 
 router = APIRouter(prefix="/api/entries", tags=["entries"])
 
@@ -51,7 +51,7 @@ def _labels(session: Session, statement_ids: Sequence[int | None]) -> dict[int, 
 def _to_out(entry: Entry, shares: dict[int, dict[str, int]], labels: dict[int, Statement]) -> EntryOut:
     st = labels.get(entry.statement_id) if entry.statement_id else None
     return EntryOut(
-        **entry.model_dump(),
+        **(entry.model_dump() | {"rotate_seed": entry.rotation}),
         statement_label=st.label if st else None,
         statement_cut_at=st.cut_at if st else None,
         shares=shares.get(entry.id, {}),
@@ -72,7 +72,7 @@ def list_entries(
     # ge=1 不是洁癖：limit=-1 会变成 SQL 的 LIMIT -1 ＝ 不限，
     # 一次把整个账本吐出来，还让「只算了最近 500 笔」那句截断提示失真
     limit: int = Query(200, ge=1, le=1000),
-    session: Session = Depends(get_session),
+    session: Session = Depends(get_snapshot),
     _: Member = Depends(current_member),
 ):
     stmt = (
@@ -91,7 +91,7 @@ def list_entries(
 @router.get("/{entry_id}", response_model=EntryOut)
 def get_entry(
     entry_id: int,
-    session: Session = Depends(get_session),
+    session: Session = Depends(get_snapshot),
     _: Member = Depends(current_member),
 ):
     """单独取一笔 —— 编辑页按 id 直接开，刷新和深链都能用。"""
@@ -99,6 +99,18 @@ def get_entry(
     if entry is None or entry.deleted_at is not None:
         raise not_found("entry")
     return to_entry_out(session, entry)
+
+
+@router.get("/{entry_id}/history", response_model=list[EntryHistoryItem])
+def entry_history(
+    entry_id: int,
+    session: Session = Depends(get_session),
+    _: Member = Depends(current_member),
+):
+    """这笔账的改动记录，从旧到新。删掉的也能查"""
+    if session.get(Entry, entry_id) is None:
+        raise not_found("entry")
+    return audit.entry_history(session, entry_id)
 
 
 #: 「查幂等键 → 记账 → 写幂等键」必须是一步：两条带同一个键的请求并发进来

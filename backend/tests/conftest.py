@@ -19,7 +19,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from fastapi.testclient import TestClient
 
 from app.auth import hash_password
-from app.db import get_session
+from app.db import get_session, get_snapshot
 from app.main import app as fastapi_app
 from app.models import Member
 from app.services import settings as settings_svc
@@ -100,6 +100,8 @@ def client(session: Session):
             raise
 
     fastapi_app.dependency_overrides[get_session] = _session
+    # 共用一个 Session 时它多半已经在事务里，再 BEGIN 会报错。真的那条在 test_bill 里用文件库测
+    fastapi_app.dependency_overrides[get_snapshot] = _session
     yield TestClient(fastapi_app)   # 不用 with：避免触发 lifespan 去建真实的库
     fastapi_app.dependency_overrides.clear()
 

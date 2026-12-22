@@ -82,6 +82,45 @@ def test_pairwise_drops_fully_offset_pairs() -> None:
     assert plan_pairwise({(1, 2): 5_000, (2, 1): 5_000}) == []
 
 
+def test_pairwise_drops_debts_that_go_round_in_a_circle() -> None:
+    """1 欠 2、2 欠 3、3 又欠 1：绕一圈的部分谁都不用转。"""
+    assert plan_pairwise({(1, 2): 500, (2, 3): 500, (3, 1): 500}) == []
+    assert plan_pairwise({(1, 2): 900, (2, 3): 700, (3, 1): 500}) == [Transfer(1, 2, 400), Transfer(2, 3, 200)]
+
+
+def test_pairwise_without_circles_keeps_every_guarantee() -> None:
+    """∀ 随机债权：每人净额不变、不冒出新的债权关系、不加额；余额全 0 时方案必空；
+    输入换个顺序结果一样。余额全 0 的那半要自己造 —— 随机撞不上。"""
+    rng = random.Random(20261223)
+    empty = 0
+    for i in range(800):
+        n = rng.randint(3, 6)
+        debts: dict[tuple[int, int], int] = {}
+        for _ in range(rng.randint(2, 14)):
+            a, b = rng.sample(range(1, n + 1), 2)
+            debts[a, b] = debts.get((a, b), 0) + rng.randint(1, 30_000)
+        net = {m: 0 for m in range(1, n + 1)}
+        for (d, c), v in debts.items():
+            net[d] -= v
+            net[c] += v
+        if i % 2:
+            for t in plan_simplified(net):       # 大家照「最少转账」转清了：反向抵掉
+                debts[t.to_id, t.from_id] = debts.get((t.to_id, t.from_id), 0) + t.amount
+            net = {m: 0 for m in net}
+        plan = plan_pairwise(debts)
+        assert all(v == 0 for v in apply_transfers(net, plan).values()), (debts, plan)
+        for t in plan:
+            owed = debts.get((t.from_id, t.to_id), 0) - debts.get((t.to_id, t.from_id), 0)
+            assert 0 < t.amount <= owed, (debts, plan)
+        if not any(net.values()):
+            empty += 1
+            assert plan == [], debts
+        items = list(debts.items())
+        rng.shuffle(items)
+        assert plan_pairwise(dict(items)) == plan
+    assert empty >= 400
+
+
 def test_simplified_never_more_transfers_than_pairwise() -> None:
     """最少转账的卖点就是笔数不会更多。"""
     pair_debts = {(2, 1): 30_000, (3, 1): 20_000, (3, 2): 15_000, (1, 3): 5_000}

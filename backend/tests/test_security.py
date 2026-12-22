@@ -304,3 +304,91 @@ def test_create_member_does_not_reveal_names_without_password(client: TestClient
     assert r.status_code == 400 and r.json()["code"] == "password_too_short"
     r = client.post("/api/members", json={"name": taken, "password": "pw123456"}, headers=auth)
     assert r.status_code == 409 and r.json()["code"] == "name_taken"
+
+
+def test_backup_path_can_only_leave_home_from_the_server(client: TestClient, auth, session, tmp_path) -> None:
+    """网页上只许留在 backend/backups 里、或者原样存回现在的值：服务多半是 root 跑的，
+    放开的话一张 token 就能让它往任意位置写整本账。拒的时候给出能照抄的命令"""
+    from app.services import settings as settings_svc
+
+    put = lambda v: client.put("/api/settings/backup_path", json={"value": v}, headers=auth)  # noqa: E731
+    now = settings_svc.get(session, "backup_path")          # conftest 指到 tmp 的那个，不在默认目录里
+    outside = str(tmp_path / "it's here")
+    for v in (outside, "../elsewhere", "./backups/../data", "./backups2"):
+        r = put(v)
+        assert r.status_code == 403 and r.json()["code"] == "backup_path_locked", v
+    assert settings_svc.get(session, "backup_path") == now
+    import shlex
+    assert shlex.split(put(outside).json()["detail"]["command"])[-2:] == ["tools.backup_dir", outside]
+
+    assert put(now).status_code == 200, "没改就不该拦"
+    assert put("./backups").status_code == 200
+    assert put("./backups/2026").status_code == 200
+    assert put(now).status_code == 403, "离开之后就回不去了，得上服务器"
+
+
+def test_colors_and_icons_with_a_trailing_newline_are_refused(client: TestClient, auth, members) -> None:
+    """re.match 配 $ 会放过结尾的换行"""
+    assert client.patch(f"/api/members/{members[0].id}", json={"color": "#112233\n"}, headers=auth).status_code == 400
+    assert client.post("/api/categories", json={"name": "x", "color": "#112233\n"}, headers=auth).status_code == 400
+    assert client.post("/api/categories", json={"name": "x", "icon": "home\n"}, headers=auth).status_code == 400
+
+
+def test_renewing_gives_a_full_length_token(client: TestClient, auth, members, session) -> None:
+    """满 90 天所有人被踢，正在天天用的也一样 —— 没过期就能换一张从现在算起的"""
+    import datetime as dt
+
+    import jwt
+
+    from app import auth as auth_mod
+
+    me = members[0]
+    now = dt.datetime.now(dt.timezone.utc)
+    claims = {"sub": str(me.id), "pw": auth_mod.session_tag(me), "iat": now - dt.timedelta(days=89)}
+    sign = lambda exp: {"Authorization": "Bearer " + jwt.encode(  # noqa: E731
+        {**claims, "exp": exp}, auth_mod.SECRET, algorithm=auth_mod.ALGORITHM)}
+    old = sign(now + dt.timedelta(days=1))
+    r = client.post("/api/auth/renew", headers=old)
+    assert r.status_code == 200 and list(r.json()) == ["token"]
+    left = jwt.decode(r.json()["token"], auth_mod.SECRET, algorithms=[auth_mod.ALGORITHM])["exp"] - now.timestamp()
+    assert left > (auth_mod.TOKEN_DAYS - 1) * 86400
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {r.json()['token']}"}).json()["id"] == me.id
+
+    assert client.post("/api/auth/renew", headers=sign(now - dt.timedelta(seconds=5))).status_code == 401, "过期的不续"
+    assert client.post("/api/auth/renew").status_code == 401
+    # 改过密码：之前发的那张不能靠续期活下来
+    client.patch(f"/api/members/{me.id}", json={"password": "newpass1", "old_password": "pw123456"}, headers=auth)
+    assert client.post("/api/auth/renew", headers=old).status_code == 401
+
+
+def test_an_unrecognised_reverse_proxy_is_called_out_once(session, members, monkeypatch) -> None:
+    """反代的地址没告诉后端：来源全是反代，节流按名字锁人。照真实部署那样套上 uvicorn 认反代的那一层"""
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    from app.db import get_session
+    from app.main import app
+    from app.routers import auth as auth_router
+
+    said: list[str] = []
+
+    class Log:
+        def warning(self, msg: str, *args) -> None:  # noqa: ANN002
+            said.append(msg % args)
+
+    monkeypatch.setattr(auth_router, "log", Log())
+    monkeypatch.setattr(auth_router, "_proxy_warned", False)
+    monkeypatch.setitem(app.dependency_overrides, get_session, lambda: session)
+
+    def login(peer: str, trusted: str, forwarded: str | None = "203.0.113.9") -> None:
+        c = TestClient(ProxyHeadersMiddleware(app, trusted_hosts=trusted), client=(peer, 5000))
+        c.post("/api/auth/login", json={"name": "a", "password": "x"},
+               headers={"x-forwarded-for": forwarded} if forwarded else {})
+
+    login("172.18.0.1", "127.0.0.1,::1,172.16.0.0/12")
+    login("127.0.0.1", "127.0.0.1,::1")
+    login("192.168.1.20", "127.0.0.1", forwarded=None)       # 家里直连，没有反代
+    login("8.8.4.4", "127.0.0.1")                            # 外网直连、自己伪造的头：配了也没用
+    assert said == [], "认了反代的、没有反代的都不该说"
+    login("172.18.0.1", "127.0.0.1,::1")
+    login("172.18.0.1", "127.0.0.1,::1")
+    assert len(said) == 1 and "172.18.0.1" in said[0] and "FORWARDED_ALLOW_IPS" in said[0]

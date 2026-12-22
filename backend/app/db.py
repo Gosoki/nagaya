@@ -11,6 +11,7 @@ import os
 from collections.abc import Iterator
 from pathlib import Path
 
+from fastapi import Depends
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, create_engine
@@ -55,3 +56,18 @@ def _sqlite_pragmas(dbapi_connection, connection_record) -> None:
 def get_session() -> Iterator[Session]:
     with Session(engine) as session:
         yield session
+
+
+def get_snapshot(session: Session = Depends(get_session)) -> Session:
+    """给「一次请求里要查好几条、几条之间还得对得上」的读接口用：整个请求看同一瞬间的账本。
+
+    pysqlite 要到第一条增删改才发 BEGIN，光读的请求里每条 SELECT 各看各的最新状态。
+    账单要查十来条，别人正好在中间存了一笔，就会数到他垫的钱、没数到分摊，算出一本
+    不平的账 —— GET /api/bill 直接 500，账其实是好的（三个人压着写时约 8% 的请求会撞上）。
+    显式 BEGIN 之后，WAL 从第一条 SELECT 起就只给看那一刻的样子；它不挡别人写。
+
+    **只给不写库的接口用**：拿着旧快照再去写，别人这中间提交过的话 SQLite 立刻报 locked，
+    busy_timeout 也不等。随请求结束时 Session 关闭一起回滚。
+    """
+    session.connection().exec_driver_sql("BEGIN")
+    return session

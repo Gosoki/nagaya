@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import os
 import re
 import shutil
@@ -31,6 +32,8 @@ from sqlmodel import Session
 from app.models import JST
 from app.services import settings as settings_svc
 from app.settings_spec import SETTINGS_SPEC
+
+log = logging.getLogger("nagaya")
 
 class BackupError(ValueError):
     """和 LedgerError 同一条线：{code, message, detail}，界面文案留在前端。"""
@@ -119,7 +122,9 @@ def _source_bytes(src: Path | None) -> int:
 
 # ---------------------------------------------------------------- 预检
 
-def _prepare_dir(raw: str) -> Path:
+def _prepare_dir(raw: str, create: bool = False) -> Path:
+    """目录能不能用。`create` 只有真要写备份的 run() 和 tools.backup_dir 给 True ——
+    看一眼状态（GET）不许在盘上建东西"""
     try:
         # 解析也放进来：库里要是已经存了坏路径（NUL 之类，老版本没拦），
         # resolve() 抛的是 ValueError —— 不接住的话设置页的备份状态直接 500
@@ -128,6 +133,11 @@ def _prepare_dir(raw: str) -> Path:
         raise BackupError("backup_dir_missing", f"备份目录用不了（{e}）", path="", parent="") from e
     try:
         existed = directory.is_dir()
+        if not existed and not create:
+            raise BackupError(
+                "backup_dir_missing", f"备份目录不存在：{directory}",
+                path=str(directory), parent=str(directory.parent),
+            )
         # **只建最后一级**（parents=False）。填成 /Volumes/移动盘/backups 而盘没插时，
         # parents=True 会老老实实在内置盘上把 /Volumes/移动盘 也建出来 ——
         # 从此备份全写在本机、人却以为在移动盘上。少建一级，这种错当场就报出来。
@@ -204,6 +214,10 @@ def _tables(con_or_session: Any) -> dict[str, int]:
     # 这条语句整段搞坏，而那时报出来的是「备份损坏」，指不到真正的原因
     return {n: run(f'select count(*) from "{n}"')[0][0] for n in sorted(names)}
 
+#: 这几张的行会被真删（撤销「没问题」、清掉个人偏好），一增一减的时候前后两次条数夹不住备份那一瞬间
+_ROWS_COME_AND_GO = {"review_ack", "member_pref"}
+
+
 def _verify(path: Path, low: dict[str, int], high: dict[str, int]) -> dict[str, int]:
     """把刚写出来的文件当成陌生人：独立连接、只读打开、从头验一遍。
 
@@ -241,6 +255,8 @@ def _verify(path: Path, low: dict[str, int], high: dict[str, int]) -> dict[str, 
             path=str(path), missing=missing,
         )
     for table, n in got.items():
+        if table in _ROWS_COME_AND_GO:
+            continue
         # 上下界：备份是某一瞬间的快照，这中间别人可能正好记了一笔。
         # 卡死等号会时不时误报一次「备份损坏」—— 假警报比不报更伤，
         # 因为下一次真坏的时候没人会当回事
@@ -333,30 +349,108 @@ def _fsync_dir(directory: Path) -> None:
     finally:
         os.close(fd)
 
-def _prune(directory: Path, keep: int, protect: Path) -> list[str]:
-    """留最近 keep 份。
+def _expired(names: list[str], keep: int, now: dt.datetime) -> list[str]:
+    """该轮转掉的那些，从新到旧。留下的是两组的并集：
 
-    按**文件名**排序而不是 mtime：名字里是零填充的时间戳，而 mtime 会被
+      * 最近 24 小时里最新的 keep 份 —— 一口气点几十次也不会把盘堆满；
+      * 每个**有备份的日子**（JST）最新的一份，留最近 keep 个这样的日子 ——
+        原来只数份数，手点 40 次「立即备份」就把前面一个月每天那份全挤掉了；
+        数「有备份的日子」而不是日历上的天，停了两个月再开也不会把旧的一次清光。
+    """
+    newest_first = sorted(names, reverse=True)
+    at = {n: dt.datetime.strptime(n, NAME_FMT) for n in newest_first}
+    recent = [n for n in newest_first if now - at[n] <= dt.timedelta(hours=24)][:keep]
+    daily: dict[dt.date, str] = {}
+    for n in newest_first:
+        daily.setdefault(at[n].date(), n)
+    kept = {*recent, *list(daily.values())[:keep]}
+    return [n for n in newest_first if n not in kept]
+
+
+def _has_lost_entries(old: Path, new: Path) -> bool:
+    """`old` 里有没有 `new` 里找不到的账。app 删账是软删，行一直在 —— 找不到就只能是
+    整个库被换成了别的（恢复了一份旧备份、拷错了文件）。
+
+    连 created_at 一起比：换回旧库之后新记的账会接着旧编号往下排，只比 id 的话
+    同一个号指着两笔不同的账也看不出来"""
+    con = sqlite3.connect(f"{old.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        con.execute("attach ? as made", (f"{new.resolve().as_uri()}?mode=ro",))
+        return con.execute(
+            "select 1 from main.entry o where not exists (select 1 from made.entry n"
+            " where n.id = o.id and n.created_at is o.created_at) limit 1"
+        ).fetchone() is not None
+    finally:
+        con.close()
+
+
+def _prune(directory: Path, keep: int, protect: Path) -> tuple[list[str], str | None]:
+    """轮转。返回（删掉的，因为里面有现在账本没有的账而特意留下的那一份）。
+
+    待删的从新到旧先和刚做好的 `protect` 比一遍：第一份带着「丢了的账」的留下 ——
+    它是换库之前最完整的那份，更旧的照删。没有这一步的话，换错库之后备份照跑，
+    keep 天之内就把完整的那几份全转掉了。
+
+    认**文件名**里的时间而不是 mtime：名字里是零填充的时间戳，而 mtime 会被
     拷贝/rsync/同步盘改掉 —— 按 mtime 排的话，一次「把备份拷到移动硬盘再拷回来」
     就能让最老的那份排到最前面，然后被当成新的留下、把真正的新备份删掉。
     """
     if keep <= 0:
-        return []
-    files = sorted(p for p in directory.iterdir() if _is_ours(p.name))
+        return [], None
+    names = [p.name for p in directory.iterdir() if _is_ours(p.name)]
     removed: list[str] = []
-    for p in files[:-keep]:
+    kept_lost: str | None = None
+    # 「现在」取刚做好那份名字里的时间：系统时钟往回调过之后，名字是接着旧的往后排的
+    for name in _expired(names, keep, dt.datetime.strptime(protect.name, NAME_FMT)):
+        p = directory / name
         if p == protect:
             continue              # 刚做好那份永远不删
+        if kept_lost is None:
+            try:
+                if _has_lost_entries(p, protect):
+                    kept_lost = name
+                    log.warning("旧备份 %s 里有现在账本里没有的账（账本多半被换过），留着不删", name)
+                    continue
+            except sqlite3.Error as e:
+                # 被锁、盘读不了：下一轮再看。文件本身坏了、或者老到没有 entry 表的照常轮转 ——
+                # 那种再等多少轮也比不了，留着就永远删不掉
+                if isinstance(e, sqlite3.OperationalError) and "no such table" not in str(e):
+                    log.warning("旧备份 %s 比对不了（%s），这一轮先不删", name, e)
+                    continue
         try:
             p.unlink()
             removed.append(p.name)
         except OSError:
             pass                  # 删不掉不算备份失败：那一份已经落地了
-    return removed
+    return removed, kept_lost
+
+
+#: 上一次没做成的备份：(目录, 错误码)。做成一次就清空，重启也清空 —— 每小时会再试，坏的话马上又有。
+#: 只在「目录里一份都没有」时拿来说话（见 _probe）：从来没成功过的话，现场探目录一切正常，
+#: 屏幕上只有一句「还没有备份」，没人知道它其实一直在失败
+_last_failure: tuple[str, str] | None = None
+
 
 def run(session: Session) -> dict[str, Any]:
-    """做一份备份。成功返回文件信息，失败抛 BackupError（一个字节都不会留下）。"""
-    directory = _prepare_dir(_raw_path(session))
+    """做一份备份。成功返回文件信息，失败抛 BackupError（一个字节都不会留下），并记下来给 _probe。"""
+    global _last_failure
+    where = _safe_path(_raw_path(session))
+    try:
+        made = _run(session)
+    except BackupError as e:
+        # 空账本没什么可备的；账本不平那次备份其实做成了 —— 都不是「没做成」
+        if e.code not in ("backup_empty_source", "ledger_invariant_broken"):
+            _last_failure = (where, e.code)
+        raise
+    except Exception:
+        _last_failure = (where, "backup_failed")
+        raise
+    _last_failure = None
+    return made
+
+
+def _run(session: Session) -> dict[str, Any]:
+    directory = _prepare_dir(_raw_path(session), create=True)
     _check_space(source_path(session), directory)
     _sweep_parts(directory)
 
@@ -425,7 +519,7 @@ def run(session: Session) -> dict[str, Any]:
         )
 
     keep = int(settings_svc.get(session, "backup_keep") or 0)
-    pruned = _prune(directory, keep, protect=final)
+    pruned, kept_lost = _prune(directory, keep, protect=final)
     return {
         "path": str(final),
         "name": final.name,
@@ -433,6 +527,7 @@ def run(session: Session) -> dict[str, Any]:
         "at": stamp.replace(tzinfo=None).isoformat(timespec="seconds"),
         "rows": sum(counts.values()),
         "pruned": pruned,
+        "kept_lost": kept_lost,
     }
 
 # ---------------------------------------------------------------- 状态
@@ -499,7 +594,8 @@ def _stale_copies(src: Path | None) -> dict[str, Any] | None:
 
 
 def status(session: Session) -> dict[str, Any]:
-    """现在这一刻备份能不能做、上一份是什么时候 —— 全部现场探，不读存下来的结论。"""
+    """现在这一刻备份能不能做、上一份是什么时候 —— 全部现场探，不读存下来的结论
+    （只有一个例外：一份都没有时，说一声上次为什么没做成，见 _last_failure）。"""
     return _probe(**_status_inputs(session))
 
 
@@ -526,14 +622,23 @@ def _probe(raw: str, every: int, keep: int, src: Path | None) -> dict[str, Any]:
         "stale_copies": _stale_copies(src),
     }
     try:
-        directory = _prepare_dir(raw)
+        where = Path(out["path"])
+        ours = not out["custom_path"] or where.is_relative_to((BASE_DIR / "backups").resolve())
+        if ours and not where.exists() and where.parent.is_dir():
+            # 默认目录（或者它下面的一级）还没建：第一次备份时会建，不是出错。
+            # 盘够不够、是不是同一块盘先拿上一级算
+            directory, files = where.parent, []
+        else:
+            directory = _prepare_dir(raw)
+            files = sorted(p for p in directory.iterdir() if _is_ours(p.name))
         _check_space(src, directory)
     except BackupError as e:
         out["error"] = e.code
         return out
 
-    files = sorted(p for p in directory.iterdir() if _is_ours(p.name))
     out["count"] = len(files)
+    if not files and _last_failure is not None and _last_failure[0] == out["path"]:
+        out["error"] = _last_failure[1]
     newest = files[-1] if files else None
     if newest is not None:
         # **真打开看一眼**，不是数一数文件名。位腐、同步盘传了一半、

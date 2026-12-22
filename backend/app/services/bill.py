@@ -13,7 +13,7 @@
 
 账单展示 = 上期结转 + 本期发生 + 本期已收付：
 
-    closing = opening + (已垫付 − 应担) + (转出 − 转入)
+    closing = opening + (垫付 − 代收 − 应担) + (转出 − 转入)
 """
 
 from __future__ import annotations
@@ -131,7 +131,8 @@ def _opening(session: Session, statement: Statement | None) -> dict[int, int]:
     ids = _earlier_ids(session, statement)
     if ids is not None and not ids:
         return {}
-    # **垫付和应担必须在同一条 SQL 里数完。**
+    # **垫付和应担必须在同一条 SQL 里数完。**（账单的读接口现在整个请求看同一刻的账本，
+    # 见 db.get_snapshot；出账这类写接口的前半段没有，这里仍然不能拆。）
     # 分成两条 SELECT 的话它们不在同一个快照上 —— pysqlite 不会为 SELECT 开事务，
     # 每条自己取一次最新状态。于是别人在这两条之间记了一笔（手机上按下保存，
     # 电脑上正好在看账单），这边就会「数到了他垫的钱、没数到他应担的份」，
@@ -237,16 +238,84 @@ def help_buy_for(
     return bearers[0] if len(bearers) == 1 and bearers[0] != payer_id else None
 
 
-def build_bill(session: Session, statement: Statement | None = None) -> dict[str, Any]:
-    """statement 传 None ＝ 当前这张还没出的草稿账单。"""
-    # **草稿的「最近一张」要在读账目之前拿。** pysqlite 的读不开事务，每条 SELECT 各看各的快照：
+def _spending(
+    entries: list[Entry], shares: dict[int, dict[int, int]], fixed: set[int]
+) -> dict[str, tuple[int | None, int, int]]:
+    """「其他开销」按分类合起来：{key: (分类 id, 合计, 笔数)}。不含固定费分类和转账。
+
+    帮买、收入各自单独成类，不管挂着哪个分类 —— 混进「伙食」里的话，那一类花了多少就看不出来了。
+    收入给正数。
+    """
+    out: dict[str, tuple[int | None, int, int]] = {}
+    for e in entries:
+        if e.kind == EntryKind.settlement or e.category_id in fixed:
+            continue
+        cid = None
+        if e.kind == EntryKind.income:
+            key = "income"
+        elif help_buy_for(e.kind, e.payer_id, shares.get(e.id, {})) is not None:
+            key = "help"
+        else:
+            cid = e.category_id
+            key = "none" if cid is None else f"c{cid}"
+        _, total, count = out.get(key, (None, 0, 0))
+        out[key] = (cid, total + abs(e.amount_jpy), count + 1)
+    return out
+
+
+def _spending_rows(
+    session: Session, entries: list[Entry], shares: dict[int, dict[int, int]], fixed: set[int],
+    prev: Statement | None,
+) -> list[dict[str, Any]]:
+    """上面那份，每类带上「上一张同一类多少」。金额大的在前，收入排最后。"""
+    now = _spending(entries, shares, fixed)
+    before = None
+    if prev is not None and now:
+        old = entries_of(session, prev.id)
+        before = _spending(old, _shares_of(session, [e.id for e in old]), fixed)
+    return [
+        {"key": key, "category_id": cid, "total": total, "count": count,
+         "prev_total": None if before is None else before.get(key, (None, 0, 0))[1]}
+        for key, (cid, total, count) in sorted(now.items(), key=lambda kv: (kv[0] == "income", -kv[1][1], kv[0]))
+    ]
+
+
+def _fixed_ids(session: Session) -> set[int]:
+    """固定费分类（含归档的）"""
+    return set(session.exec(select(Category.id).where(Category.monthly == True)))  # noqa: E712
+
+
+def _all_members(session: Session) -> list[Member]:
+    return list(session.exec(select(Member).order_by(Member.display_order, Member.id)))
+
+
+def review_keys(session: Session, viewer_id: int) -> set[str]:
+    """这个人此刻在草稿上能看到的「待核对」各条的 key（点过「没问题」的也算）。"""
+    entries = unbilled(session)
+    shares = _shares_of(session, [e.id for e in entries])
+    fixed = _fixed_ids(session)
+    helped = {
+        e.id: who for e in entries
+        if (who := help_buy_for(e.kind, e.payer_id, shares.get(e.id, {}), fixed_cost=e.category_id in fixed))
+        is not None
+    }
+    return review.keys_of(
+        review.draft_review(session, entries, shares, _all_members(session), fixed, helped, viewer_id)
+    )
+
+
+def build_bill(
+    session: Session, statement: Statement | None = None, *, viewer_id: int | None = None
+) -> dict[str, Any]:
+    """statement 传 None ＝ 当前这张还没出的草稿账单。viewer_id：谁在看（review.share_edits 只给当事人）。"""
+    # **草稿的「最近一张」要在读账目之前拿。** 调用方没开快照（db.get_snapshot）时，每条 SELECT 各看各的：
     # 放到最后再读的话，别的手机正好在这中间出完账，拿到的就是「旧草稿 + 新 id」——
     # 弹框照样勾着「先按上期记上：房租」，带着新 id 一路过关，房租进了下一期，
     # 再出一张只有房租的单子。先拿就只会是「旧 id + 新草稿」，最坏 409 bill_changed
     head = latest_statement_id(session) if statement is None else None
     entries = unbilled(session) if statement is None else entries_of(session, statement.id)
     shares = _shares_of(session, [e.id for e in entries])
-    members = list(session.exec(select(Member).order_by(Member.display_order, Member.id)))
+    members = _all_members(session)
     if statement is None:
         opening = _opening(session, None)
         live_balances: dict[int, int] | None = None
@@ -254,14 +323,15 @@ def build_bill(session: Session, statement: Statement | None = None) -> dict[str
         opening, live_balances = _opening_and_live(session, statement, [m.id for m in members])
 
     owed: dict[int, int] = {}
-    paid: dict[int, int] = {}
+    paid: dict[int, int] = {}           # 只算支出
+    collected: dict[int, int] = {}      # 他代收的收入，正数。混进 paid 里就成了「已垫付 -¥16,891」
     out_: dict[int, int] = {}
     in_: dict[int, int] = {}
     total_expense = total_income = 0
     #: 帮买那几笔。合计照算（口径不变），账单上注一句「含帮买 ¥X」，复制出去的文字里单列
     help_items: list[dict[str, Any]] = []
-    #: 固定费分类（含归档的）：挂在这上面的不认作帮买，理由见 help_buy_for
-    fixed = set(session.exec(select(Category.id).where(Category.monthly == True)))  # noqa: E712
+    #: 挂在这上面的不认作帮买，理由见 help_buy_for
+    fixed = _fixed_ids(session)
 
     for e in entries:
         if e.kind == EntryKind.settlement:
@@ -269,10 +339,10 @@ def build_bill(session: Session, statement: Statement | None = None) -> dict[str
             if e.to_member_id is not None:
                 in_[e.to_member_id] = in_.get(e.to_member_id, 0) + e.amount_jpy
             continue
-        paid[e.payer_id] = paid.get(e.payer_id, 0) + e.amount_jpy
         for m, sh in shares.get(e.id, {}).items():
             owed[m] = owed.get(m, 0) + sh
         if e.kind == EntryKind.expense:
+            paid[e.payer_id] = paid.get(e.payer_id, 0) + e.amount_jpy
             total_expense += e.amount_jpy
             helped = help_buy_for(e.kind, e.payer_id, shares.get(e.id, {}), fixed_cost=e.category_id in fixed)
             if helped is not None:
@@ -281,19 +351,23 @@ def build_bill(session: Session, statement: Statement | None = None) -> dict[str
                      "amount": e.amount_jpy, "title": e.title}
                 )
         else:
+            collected[e.payer_id] = collected.get(e.payer_id, 0) - e.amount_jpy
             total_income += e.amount_jpy
 
     rows = []
     closing: dict[int, int] = {}
     for m in members:
         o = opening.get(m.id, 0)
-        c = o + (paid.get(m.id, 0) - owed.get(m.id, 0)) + (out_.get(m.id, 0) - in_.get(m.id, 0))
+        c = (
+            o + (paid.get(m.id, 0) - collected.get(m.id, 0) - owed.get(m.id, 0))
+            + (out_.get(m.id, 0) - in_.get(m.id, 0))
+        )
         closing[m.id] = c
         # 搬走的人：**还有账就留着，全零就不占位**。
         # 欠着钱走的必须一直挂在账单上直到结清（这也是「退出不删人」的意义）；
         # 但结清了还天天占一行 0，往后每张账单都得带着前室友的名字
         moved_out_and_clear = not m.is_active() and not (
-            o or c or owed.get(m.id) or paid.get(m.id) or out_.get(m.id) or in_.get(m.id)
+            o or c or owed.get(m.id) or paid.get(m.id) or collected.get(m.id) or out_.get(m.id) or in_.get(m.id)
         )
         if moved_out_and_clear:
             continue
@@ -303,6 +377,7 @@ def build_bill(session: Session, statement: Statement | None = None) -> dict[str
                 "opening": o,
                 "owed": owed.get(m.id, 0),
                 "paid": paid.get(m.id, 0),
+                "collected": collected.get(m.id, 0),
                 "transferred_out": out_.get(m.id, 0),
                 "transferred_in": in_.get(m.id, 0),
                 "closing": c,
@@ -379,6 +454,7 @@ def build_bill(session: Session, statement: Statement | None = None) -> dict[str
         "total_income": total_income,
         "help_total": sum(h["amount"] for h in help_items),
         "help_items": help_items,
+        "spending": _spending_rows(session, entries, shares, fixed, prev),
         "entry_count": len(entries),
         "members": rows,
         "transfers": [t._asdict() for t in transfers],
@@ -390,11 +466,13 @@ def build_bill(session: Session, statement: Statement | None = None) -> dict[str
         "edited_after_cut": _edited_after_cut(session, statement, rows, total_expense),
         # 已出的账单上「本期固定费」列哪几项（没记钱的按 ¥0 列）。草稿那页有自己的面板
         "monthly_ids": billed_monthly_ids(session, statement) if statement is not None else None,
-        # 草稿上要人看一眼的几样（参与人和在籍日对不上、疑似重复、离群），只标不改。
+        # 草稿上要人看一眼的几样（见 review.py），只标不改，点过「没问题」的不列。
         # 已出的账单不给：D30 改过固定费的日期、冻结的历史，挂上去就是永久的噪音
         "review": (
-            review.draft_review(session, entries, shares, members, fixed,
-                                {h["entry_id"]: h["for_id"] for h in help_items})
+            review.drop_acked(session, review.draft_review(
+                session, entries, shares, members, fixed,
+                {h["entry_id"]: h["for_id"] for h in help_items}, viewer_id,
+            ))
             if statement is None
             else None
         ),
@@ -416,8 +494,8 @@ def _plan(
     两种模式坏了都该是同一个样子（SettleError 故意是 500，理由见 core/settle.py）。
 
     抛出去之前把**哪几笔**分摊合计 ≠ 金额写进日志：500 页面上只有一个总数，
-    人得知道去改哪一笔。一笔都没有的话，多半是读的那一瞬间账本是斜的（并发写），
-    不是账坏了 —— 日志里也照实说。只记日志，不修。
+    人得知道去改哪一笔。一笔都没有的话，多半是读的那一瞬间账本是斜的（并发写；
+    读接口有 db.get_snapshot 挡着，只剩写接口可能），不是账坏了 —— 日志里也照实说。只记日志，不修。
     """
     try:
         total = sum(balances.values())
@@ -723,14 +801,36 @@ def list_totals(session: Session) -> dict[int, int]:
 def list_settled(session: Session, statements: list[Statement]) -> dict[int, bool]:
     """每张账单结清了没有，一次查完。
 
-    判据和 settlement_progress 一模一样（按这张的方案，该给的钱后来给够了没有），
-    只是把「每张各查一次转账」换成「转账只查一次，在内存里按张分」——
-    转账本来就没几笔，而账单会一直变多。
+    判据和 settlement_progress 是同一份（_covers、_covers_now），只是转账只查一次、在内存里按张分；
+    冻结方案没付够的那几张要的「改后的账」也只查一次，按出账先后往上累加 —— 账单会一直变多，
+    不能一张查一遍。
     """
-    if not statements:
-        return {}
-    # 四列就够，不造 ORM 对象：这个循环是「账单数 × 转账数」，两样都只会越来越多
-    rows = list(
+    transfers = _transfer_rows(session)
+    paid = {st.id: _paid_since(transfers, st.cut_at) for st in statements}
+    out = {st.id: _covers(paid[st.id], _frozen_plan(st)) for st in statements}
+    if all(out.values()):
+        return out
+    debts = _debts_by_statement(session)
+    upto: dict[tuple[int, int], int] = {}
+    # 累加要从头一张开始，不管这次问的是哪几张
+    for sid in session.exec(select(Statement.id).order_by(Statement.cut_at, Statement.id)):
+        for pair, amount in debts.get(sid, {}).items():
+            upto[pair] = upto.get(pair, 0) + amount
+        if out.get(sid) is False:
+            out[sid] = _covers_now(paid[sid], upto)
+    return out
+
+
+# ------------------------------------------------ 「已结清」的判据
+
+
+def _frozen_plan(statement: Statement) -> list[Transfer]:
+    return [Transfer(**t) for t in (statement.snapshot_json or {}).get("transfers") or []]
+
+
+def _transfer_rows(session: Session) -> list[tuple[dt.datetime, int, int, int]]:
+    """全部没删的转账：(记账时刻, 转出, 转入, 金额)。四列就够，不造 ORM 对象"""
+    return list(
         session.exec(
             select(Entry.created_at, Entry.payer_id, Entry.to_member_id, Entry.amount_jpy).where(
                 Entry.kind == EntryKind.settlement,
@@ -739,21 +839,52 @@ def list_settled(session: Session, statements: list[Statement]) -> dict[int, boo
             )
         )
     )
-    out: dict[int, bool] = {}
-    for st in statements:
-        plan = (st.snapshot_json or {}).get("transfers") or []
-        if not plan:
-            out[st.id] = True
-            continue
-        pairs = {(t["from_id"], t["to_id"]) for t in plan}
-        paid: dict[tuple[int, int], int] = {}
-        for created, frm, to, amount in rows:
-            if created <= st.cut_at:
-                continue
-            key = (frm, to)
-            if key in pairs:
-                paid[key] = paid.get(key, 0) + amount
-        out[st.id] = all(paid.get((t["from_id"], t["to_id"]), 0) >= t["amount"] for t in plan)
+
+
+def _paid_since(rows: list[tuple[dt.datetime, int, int, int]], cut_at: dt.datetime) -> dict[tuple[int, int], int]:
+    """出账之后每一对一共转了多少。出账前的转账已经算在那张自己的方案里了"""
+    paid: dict[tuple[int, int], int] = {}
+    for created, frm, to, amount in rows:
+        if created > cut_at:
+            paid[frm, to] = paid.get((frm, to), 0) + amount
+    return paid
+
+
+def _covers(paid: dict[tuple[int, int], int], plan: list[Transfer]) -> bool:
+    """这份方案里每一对都付够了。空方案（没人要转钱）算付够"""
+    return all(paid.get((t.from_id, t.to_id), 0) >= t.amount for t in plan)
+
+
+def _covers_now(paid: dict[tuple[int, int], int], debts: dict[tuple[int, int], int]) -> bool:
+    """冻结方案没付够时再看一眼：按**改过之后**的账重算，付够了没有。
+
+    出账后把一笔改小了，大家照新方案还清，冻结方案那几行却永远差一截 —— 那张单子从此一直
+    挂着「没结清」。debts 是这张和更早那些单子**此刻**的逐对债权（_pair_debts 那种形状）。
+    两种算法都试：谁也说不准他们当时照着哪一种转的（simplify_debts 随时能改）。
+    放宽不出错：两种方案和此刻的净额完全对得上，只还一半不可能碰巧盖住其中任何一种。
+    """
+    if _covers(paid, plan_pairwise(debts)):
+        return True
+    net: dict[int, int] = {}
+    for (debtor, creditor), amount in debts.items():
+        net[debtor] = net.get(debtor, 0) - amount
+        net[creditor] = net.get(creditor, 0) + amount
+    return _covers(paid, plan_simplified(net))
+
+
+def _debts_by_statement(session: Session) -> dict[int, dict[tuple[int, int], int]]:
+    """每张单子自己的账此刻是谁欠谁多少：{账单: {(欠的人, 垫的人): 金额}}。一条聚合。
+
+    转账不用另算：它的分摊全记在转入人头上，「转入人欠转出人」正好就是反向抵消（同 _pair_debts）。
+    """
+    out: dict[int, dict[tuple[int, int], int]] = {}
+    for sid, debtor, creditor, total in session.exec(
+        select(Entry.statement_id, EntryShare.member_id, Entry.payer_id, func.sum(EntryShare.amount_jpy))
+        .join(Entry, Entry.id == EntryShare.entry_id)
+        .where(Entry.deleted_at.is_(None), Entry.statement_id.is_not(None))
+        .group_by(Entry.statement_id, EntryShare.member_id, Entry.payer_id)
+    ):
+        out.setdefault(sid, {})[debtor, creditor] = int(total)
     return out
 
 
@@ -990,7 +1121,8 @@ def settlement_progress(session: Session, statement: Statement | None) -> dict[s
 
     判据是「按这张单子的方案，该给的钱后来给够了没有」：出账之后记的转账，
     按「谁给谁」配对累加，每一对都够了就算结清 —— 也就是用户说的
-    「转账按钮都点过了」。
+    「转账按钮都点过了」。冻结方案没付够、但按改过之后的账重算付够了的，也算结清
+    （_covers_now）；这时 settled_transfers / settled_paid 仍照冻结方案逐行说，不跟着变绿。
 
     **不拿下一张的出账时刻当上界。** 原来是那么写的，于是「拖到下一张出账之后
     才还钱」这条最常见的路径永远点不亮：那张单子的方案是冻结的（钱到账它也不会变），
@@ -1001,36 +1133,17 @@ def settlement_progress(session: Session, statement: Statement | None) -> dict[s
     11,000 转过去，上一期那笔 10,000 也会跟着亮）。债权本来就是全局累计的，
     这个语义说得通；真要更严就得按「这一对之间的净债权是否已清」算，那是另一套。
 
-    只累计 plan 里出现过的那几对：别把下一期新冒出来的别的转账算进这一张。
+    只看方案里出现的那几对：别把下一期新冒出来的别的转账算进这一张。
     """
     if statement is None:
         return {"settled": False, "settled_transfers": [], "settled_paid": []}
-    plan = (statement.snapshot_json or {}).get("transfers") or []
-    if not plan:
-        return {"settled": True, "settled_transfers": [], "settled_paid": []}
-
-    pairs = {(t["from_id"], t["to_id"]) for t in plan}
-    rows = session.exec(
-        select(Entry).where(
-            Entry.kind == EntryKind.settlement,
-            Entry.deleted_at.is_(None),
-            Entry.created_at > statement.cut_at,
-        )
-    ).all()
-
-    paid: dict[tuple[int, int], int] = {}
-    for e in rows:
-        if e.to_member_id is None:
-            continue
-        key = (e.payer_id, e.to_member_id)
-        if key not in pairs:
-            continue
-        paid[key] = paid.get(key, 0) + e.amount_jpy
-
+    plan = _frozen_plan(statement)
+    paid = _paid_since(_transfer_rows(session), statement.cut_at)
     # 顺手把「已经转了多少」也给出去：界面要拿它算「还差多少」。
     # 原来只给一个布尔，于是部分还款之后「确认已完成」还预填全额，
     # 再按一次就重复记了一整笔
-    amounts = [paid.get((t["from_id"], t["to_id"]), 0) for t in plan]
-    done = [amounts[i] >= t["amount"] for i, t in enumerate(plan)]
-    return {"settled": all(done), "settled_transfers": done, "settled_paid": amounts}
+    amounts = [paid.get((t.from_id, t.to_id), 0) for t in plan]
+    done = [amounts[i] >= t.amount for i, t in enumerate(plan)]
+    settled = all(done) or _covers_now(paid, _pair_debts(session, statement))
+    return {"settled": settled, "settled_transfers": done, "settled_paid": amounts}
 

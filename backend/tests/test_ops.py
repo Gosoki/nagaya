@@ -126,3 +126,34 @@ def test_a_short_secret_from_the_environment_is_called_out(monkeypatch: pytest.M
     monkeypatch.setenv("NAGAYA_SECRET", "k" * auth.MIN_SECRET_BYTES)
     auth._load_secret()
     assert not said
+
+
+def test_successful_health_checks_stay_out_of_the_access_log() -> None:
+    """Docker 每 30 秒探一次活。走 uvicorn 真正写访问日志的那个 logger；失败的、别的路径、认不出的格式照记"""
+    import logging
+
+    logger = logging.getLogger("uvicorn.access")
+    fmt = '%s - "%s %s HTTP/%s" %d'
+    keeps = lambda *args: bool(logger.filter(  # noqa: E731
+        logging.LogRecord("uvicorn.access", logging.INFO, "", 0, fmt, args, None)))
+    assert not keeps("127.0.0.1:1", "GET", "/api/health", "1.1", 200)
+    assert keeps("127.0.0.1:1", "GET", "/api/health", "1.1", 500)
+    assert keeps("127.0.0.1:1", "GET", "/api/entries", "1.1", 200)
+    assert keeps("127.0.0.1:1", "GET", "/api/healthz", "1.1", 200)
+    assert keeps() and keeps("just one") and keeps(1, 2, 3, 4, 5)
+
+
+def test_setting_notes_are_written_for_roommates() -> None:
+    """说明是给不懂技术的室友看的：短、没有 markdown 星号（界面不渲染）、不露代码词；每项都有分组"""
+    import re
+
+    from app.settings_spec import SETTINGS_SPEC
+
+    for key, spec in SETTINGS_SPEC.items():
+        assert spec["group"] in {"entry", "split", "check", "backup"}, key
+        assert bool(spec.get("help_zh")) == bool(spec.get("help_ja")), f"{key}：中日两份要一起有"
+        texts = [spec[k] for k in ("note_zh", "note_ja", "help_zh", "help_ja") if spec.get(k)]
+        for text in texts:
+            assert "**" not in text and "`" not in text, key
+            assert not re.search(r"payer|order|rotate|weight|null|JSON", text), (key, text)
+        assert len(spec["note_zh"]) <= 50 and len(spec["note_ja"]) <= 60, key

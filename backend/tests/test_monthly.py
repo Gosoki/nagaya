@@ -932,7 +932,8 @@ def test_the_panel_and_carry_say_who_pays(session: Session, members) -> None:
     assert rows["水道"]["carry_payer_id"] is None
 
     made = carry_same_as_last(session, actor_id=a.id)["created"]
-    assert made == [{"category_id": c["家賃"].id, "name": "家賃", "amount": 120_000, "payer_id": b.id}]
+    assert made == [{"category_id": c["家賃"].id, "name": "家賃", "amount": 120_000, "payer_id": b.id,
+                     "carry_rule_changed": None, "last_two_differ": False}]
     assert rows_by_name(session)["家賃"]["payer_id"] == b.id
     # 翻已出的账单也有
     assert [r["payer_id"] for r in monthly_rows(session, st)["rows"]] == [a.id]
@@ -1257,7 +1258,8 @@ def test_a_fixed_cost_recorded_under_another_category_is_pointed_at(session: Ses
 
     rows = rows_by_name(session)
     assert rows["電気"]["maybe_elsewhere"] == [
-        {"entry_id": stray.id, "amount": 8_700, "category_name": "日用品", "title": "９月の電気代"}
+        {"entry_id": stray.id, "amount": 8_700, "category_name": "日用品", "title": "９月の電気代",
+         "version": stray.version, "rule": stray.split_rule_json}
     ]
     assert rows["電気"]["amount"] is None and rows["電気"]["carry_amount"] == 8_700, "弱证据不改任何默认"
     assert rows["水道"]["maybe_elsewhere"] == []
@@ -1272,6 +1274,92 @@ def test_a_fixed_cost_recorded_under_another_category_is_pointed_at(session: Ses
     create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=5_000,
                  payer_id=a.id, category_id=c["水道"].id, title="水道・電気まとめ")
     assert [x["entry_id"] for x in rows_by_name(session)["電気"]["maybe_elsewhere"]] == [stray.id]
+
+
+def test_real_titles_find_their_fixed_cost_through_the_aliases(session: Session, members) -> None:
+    """真账里被赶进「其他」的六笔水电燃气，标题一字不改：默认别名下每一笔都要指到对的那一项。
+    别名对不上任何分类的、写坏的条目不起作用；清空之后退回只比名字。"""
+    from app.services import settings as settings_svc
+
+    a, *_ = members
+    fixed = {n: Category(name=n, monthly=True, display_order=i) for i, n in enumerate(("电费", "燃气", "水费"))}
+    other = Category(name="其他", display_order=9)
+    session.add_all([*fixed.values(), other])
+    session.commit()
+    for title in ("9.27-10.14 燃气费", "9.24-10.09。 161kWh", "10.10-11.09。 523kwh", "ガス", "12.11煤气", "电费",
+                  "垃圾袋", ""):
+        create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=5_000,
+                     payer_id=a.id, category_id=other.id, title=title)
+
+    def found() -> dict[str, set[str]]:
+        return {n: {x["title"] for x in r["maybe_elsewhere"]} for n, r in rows_by_name(session).items()}
+
+    assert found() == {"电费": {"9.24-10.09。 161kWh", "10.10-11.09。 523kwh", "电费"},
+                       "燃气": {"9.27-10.14 燃气费", "ガス", "12.11煤气"}, "水费": set()}
+    # 全角的等号逗号、半角假名照认；没有等号的、名字对不上的、右边空着的那几条不起作用
+    settings_svc.set_(session, "fixed_aliases", ["燃气＝ｶﾞｽ，煤气", "垃圾袋", "房租=垃圾", "水费=", "=电费"])
+    assert found() == {"电费": {"电费"}, "燃气": {"9.27-10.14 燃气费", "ガス", "12.11煤气"}, "水费": set()}
+    settings_svc.set_(session, "fixed_aliases", [])
+    assert found() == {"电费": {"电费"}, "燃气": {"9.27-10.14 燃气费"}, "水费": set()}
+
+
+# ------------------------------------------------ 照上期之前看一眼的两句
+
+
+def test_carry_hints_compare_the_last_two_periods_of_that_item(session: Session, members) -> None:
+    """上期一次性的分法改动会被「照上期」一起抄进来，所以要说出来；两期金额不一样也要说。
+    只提示：能不能照上期、记多少，一概不变。"""
+    a, b, c_ = members
+    c = cats(session)
+    c["家賃"].same_as_last = True
+    session.add(c["家賃"])
+    even = {"mode": "ratio", "weights": {str(m.id): 1 for m in members}}
+    # 同样的分法换个写法（权重一起翻倍）不算变
+    twice = {"mode": "ratio", "weights": {str(m.id): 2 for m in members}}
+    extra = even | {"adjustments": {str(b.id): 40_000}}
+
+    def period(rent: int, rule: dict, elec: int) -> None:
+        for cat, amount, r in (("家賃", rent, rule), ("電気", elec, even)):
+            create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=amount,
+                         payer_id=a.id, category_id=c[cat].id, rule=r)
+        cut_statement(session, actor_id=a.id)
+
+    def hints(name: str) -> tuple:
+        r = rows_by_name(session)[name]
+        return r["carry_rule_changed"], r["last_two_differ"]
+
+    period(120_000, even, 8_000)
+    assert hints("家賃") == (None, False), "只有一期，没得比"
+    period(120_000, twice, 8_000)
+    assert hints("家賃") == (None, False)
+    period(121_000, extra, 9_000)
+    changed = {"weights": extra["weights"], "adjustments": extra["adjustments"]}
+    assert hints("家賃") == (changed, True)
+    assert hints("電気") == (None, True), "没开开关的只给一个布尔"
+    assert hints("水道") == (None, False)
+    # 中途一张不含这一项的小账不算一期
+    create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=500,
+                 payer_id=a.id, category_id=c["日用品"].id)
+    cut_statement(session, actor_id=a.id, include_monthly=False)
+    assert hints("家賃") == (changed, True)
+
+    assert rows_by_name(session)["家賃"]["carry_amount"] == 121_000
+    made = carry_same_as_last(session, actor_id=a.id)["created"]
+    assert [(m["amount"], m["carry_rule_changed"], m["last_two_differ"]) for m in made] == [(121_000, changed, True)]
+    # 上期有两笔：说不清上期是多少，不提
+    create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=5_000,
+                 payer_id=a.id, category_id=c["家賃"].id)
+    cut_statement(session, actor_id=a.id)
+    assert hints("家賃") == (None, False)
+
+
+def test_the_panel_gives_back_the_title_of_what_was_recorded(session: Session, members) -> None:
+    a, *_ = members
+    c = cats(session)
+    create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=8_000, payer_id=a.id,
+                 category_id=c["電気"].id, title="11.10-12.09 · 523kWh")
+    rows = rows_by_name(session)
+    assert rows["電気"]["title"] == "11.10-12.09 · 523kWh" and rows["家賃"]["title"] is None
 
 
 # ------------------------------------------------ 抄的是最近那一期（#33）

@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
+from collections import defaultdict
+from fractions import Fraction
 from typing import Any, Iterable, Sequence
 
 from sqlalchemy import func, union_all
@@ -13,6 +16,7 @@ from sqlalchemy import update as sa_update
 from sqlmodel import Session, select
 
 from app.core.rules import _prune_rule, expand, mkey, named_members, participants, pick_rule, skip_members
+from app.core.rotate import drift, pick_seed
 from app.core.split import split
 from app.models import (
     Category,
@@ -111,6 +115,18 @@ def ratio_label(num: int, den: int) -> int | float:
     判「够不够倍数」一律在调用方用整数乘法比，别拿这个数去比"""
     x = float(f"{num / den:.2g}")
     return int(x) if x.is_integer() else x
+
+
+def split_shape(rule: dict[str, Any] | None) -> tuple[Any, ...]:
+    """一条**展开过的**规则到底怎么分，拿来比「分法变没变」。
+
+    余数归谁不算分法；权重 0 和没写是一回事；2:2:2 和 1:1:1 也是一回事
+    """
+    rule = rule or {}
+    parts = {f: {k: v for k, v in (rule.get(f) or {}).items() if v} for f in ("weights", "adjustments", "exact")}
+    unit = math.gcd(*parts["weights"].values()) or 1
+    parts["weights"] = {k: v // unit for k, v in parts["weights"].items()}
+    return rule.get("mode", "ratio"), parts
 
 
 def _check_fixed_jump(
@@ -308,6 +324,9 @@ def create_entry(
         note=note,
         created_by=actor_id,
     )
+    if expanded.get("remainder_to") == "rotate" and expanded.get("mode", "ratio") == "ratio":
+        order = _canonical_order(session, participants(expanded))
+        entry.rotate_seed = pick_seed(expanded, amount, order=order, so_far=rounding_drift(session))
     session.add(entry)
     session.flush()
 
@@ -323,6 +342,25 @@ def create_entry(
     session.commit()
     session.refresh(entry)
     return entry
+
+
+def rounding_drift(session: Session) -> dict[str, Fraction]:
+    """按「逐笔轮转」记的那些账，到现在每个人被零头多算 / 少算了多少円（core/rotate）。删掉的不算。"""
+    rows = session.exec(
+        select(Entry.id, Entry.amount_jpy, Entry.split_rule_json).where(
+            Entry.deleted_at.is_(None),
+            Entry.kind != EntryKind.settlement,
+            func.json_extract(Entry.split_rule_json, "$.remainder_to") == "rotate",
+        )
+    ).all()
+    shares: dict[int, dict[str, int]] = defaultdict(dict)
+    for entry_id, member_id, yen in session.exec(
+        select(EntryShare.entry_id, EntryShare.member_id, EntryShare.amount_jpy)
+    ):
+        shares[entry_id][mkey(member_id)] = yen
+    return drift(
+        (amount, rule, shares[eid]) for eid, amount, rule in rows if rule.get("mode", "ratio") == "ratio"
+    )
 
 
 def _canonical_order(session: Session, keys: Iterable[str]) -> list[str]:
@@ -352,7 +390,7 @@ def _write_shares(session: Session, entry: Entry, expanded: dict[str, Any], paye
         entry.amount_jpy,
         order=order,
         payer=mkey(payer_id),
-        rotate_seed=entry.id or 0,
+        rotate_seed=entry.rotation,
     )
     total = sum(shares.values())
     if total != entry.amount_jpy:  # pragma: no cover —— 引擎已保证，这是最后一道闸

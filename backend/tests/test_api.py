@@ -191,6 +191,31 @@ def test_password_is_yours_alone(client, auth, members) -> None:
     assert client.post("/api/auth/login", json={"name": me.name, "password": "my-own-new-one"}).status_code == 200
 
 
+def test_login_name_needs_the_current_password_too(client, auth, members, session) -> None:
+    """手机搁桌上没锁屏：别人改掉登录名，本人一样登不进来。和改密码共用一套节流"""
+    from app.models import AuditLog
+    from sqlmodel import func, select
+
+    me = members[0]
+    url = f"/api/members/{me.id}"
+    audits = lambda: session.exec(select(func.count()).select_from(AuditLog)).one()  # noqa: E731
+    before = audits()
+    assert client.patch(url, headers=auth, json={"name": "go2"}).json()["code"] == "wrong_password"
+    assert client.patch(url, headers=auth, json={"name": "go2", "old_password": "guess"}).status_code == 403
+    session.refresh(me)
+    assert me.name == "a" and audits() == before
+    # 登录名原样发回来（和昵称一起整份提交）不算改，不要密码
+    assert client.patch(url, headers=auth, json={"name": "a", "display_name": "阿"}).status_code == 200
+    r = client.patch(url, headers=auth, json={"name": "go2", "old_password": "pw123456"})
+    assert r.status_code == 200 and r.json()["name"] == "go2"
+    assert client.post("/api/auth/login", json={"name": "go2", "password": "pw123456"}).status_code == 200
+    # 猜密码和「改密码」那条路算在一起
+    for i in range(5):
+        client.patch(url, headers=auth, json=({"name": "x"} if i % 2 else {"password": "newpass99"}) | {"old_password": "no"})
+    r = client.patch(url, headers=auth, json={"name": "x", "old_password": "pw123456"})
+    assert r.status_code == 429
+
+
 def test_left_on_can_be_cleared(client, auth, members) -> None:
     """退出日填错了要能清掉，不然那个人永远回不来。"""
     me, *_ = members
@@ -202,7 +227,7 @@ def test_left_on_can_be_cleared(client, auth, members) -> None:
 
 def test_renaming_to_a_taken_name_is_409_like_create(client, auth, members) -> None:
     me, other, *_ = members
-    r = client.patch(f"/api/members/{me.id}", headers=auth, json={"name": other.name})
+    r = client.patch(f"/api/members/{me.id}", headers=auth, json={"name": other.name, "old_password": "pw123456"})
     assert r.status_code == 409, "重名在 POST 那边是 409，PATCH 不该是 500"
 
 
@@ -306,6 +331,24 @@ def test_a_broken_default_rule_is_rejected_on_the_spot(client, auth, members) ->
     ok = client.post("/api/entries", headers=auth,
                      json={"kind": "expense", "date": "2026-09-10", "amount_jpy": 900, "payer_id": 1})
     assert ok.status_code == 201
+
+
+def test_a_memo_someone_else_changed_is_not_overwritten(client, auth) -> None:
+    """手里的字是从旧的那句改起的：不盖，带回现在的样子；要写的正好一样就放行（回话丢了的重发）"""
+    memo = client.post("/api/memos", headers=auth, json={"title": "房东", "body": "03"}).json()
+    rent = client.post("/api/categories", headers=auth, json={"name": "物业费", "monthly": True}).json()
+    for url, field, old in ((f"/api/memos/{memo['id']}", "body", "03"),
+                            (f"/api/memos/{memo['id']}", "title", "房东"),
+                            (f"/api/categories/{rent['id']}", "note", rent["note"])):
+        def save(text: str, was: str | None):
+            return client.patch(url, headers=auth, json={field: text} | ({} if was is None else {"was": was}))
+
+        assert save("别人写的", old).json()[field] == "别人写的"
+        r = save("我写的", old)
+        assert (r.status_code, r.json()["code"], r.json()["detail"]["now"]) == (409, "text_changed", "别人写的")
+        assert save("别人写的", old).status_code == 200
+        assert save("我写的", "别人写的").json()[field] == "我写的"
+        assert save("不带原文的照旧", None).json()[field] == "不带原文的照旧"
 
 
 def test_memos_crud(client, auth) -> None:
@@ -443,6 +486,23 @@ def test_prefs_follow_the_account(client, auth, session, members) -> None:
     assert client.get("/api/prefs", headers={"Authorization": f"Bearer {tb}"}).json() == {}
 
     assert client.get("/api/prefs").status_code == 401
+
+
+def test_default_payer_pref_must_be_someone_living_here(client, auth, members, session) -> None:
+    import datetime as dt
+
+    b, c = members[1], members[2]
+    put = lambda v: client.patch("/api/prefs", headers=auth, json={"default_payer": v})  # noqa: E731
+    assert put(str(b.id)).json()["default_payer"] == str(b.id)
+    c.left_on = dt.date(2026, 2, 1)
+    session.add(c)
+    session.commit()
+    for bad in (str(c.id), "9999", f"0{b.id}", f"{b.id}\n", "null", " "):
+        r = put(bad)
+        assert r.status_code == 400 and r.json()["code"] == "pref_invalid", repr(bad)
+    assert client.get("/api/prefs", headers=auth).json() == {"default_payer": str(b.id)}, "被拒的不许动到旧值"
+    assert put("").json() == {}, "空串 ＝ 清除，不留一个空值"
+    assert client.patch("/api/prefs", headers=auth, json={"scheme": ""}).status_code == 400, "别的项没有「清除」"
 
 
 def test_prefs_reject_junk(client, auth) -> None:
@@ -797,7 +857,8 @@ def test_member_names_are_trimmed_and_bounded_on_the_server_too(client: TestClie
     # PATCH 同理，替别人改昵称也一样（昵称不是只许本人改的那几样）
     r = client.patch(f"/api/members/{other.id}", headers=auth, json={"display_name": "  "})
     assert r.status_code == 400 and r.json()["code"] == "name_required"
-    r = client.patch(f"/api/members/{me.id}", headers=auth, json={"name": "y" * 65})
+    r = client.patch(f"/api/members/{me.id}", headers=auth,
+                     json={"name": "y" * 65, "old_password": "pw123456"})
     assert r.status_code == 400 and r.json()["code"] == "text_too_long", "改成登不上的名字等于把自己锁在门外"
     r = client.patch(f"/api/members/{me.id}", headers=auth, json={"display_name": " 阿 A "})
     assert r.status_code == 200 and r.json()["display_name"] == "阿 A"

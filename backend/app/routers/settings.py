@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
+import shlex
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, Depends
 from sqlmodel import Session
@@ -15,6 +18,7 @@ from app.schemas import SettingIn, SettingOut
 from app.services import audit
 from app.services import ledger as ledger_svc
 from app.services import settings as settings_svc
+from app.services.backup import BASE_DIR, backup_dir
 from app.services.backup import resolve_backup_path as backup_dir_for
 from app.settings_spec import SETTINGS_SPEC
 
@@ -31,28 +35,40 @@ def _bad(key: str, want: str) -> AppError:
     return AppError("setting_invalid", f"{key} wants {want}", key=key, want=want)
 
 
+def _out(key: str, value: Any) -> SettingOut:
+    spec = SETTINGS_SPEC[key]
+    return SettingOut(
+        key=key, value=value, type=spec["type"], hidden=bool(spec.get("hidden")), group=spec["group"],
+        note_zh=spec["note_zh"], note_ja=spec["note_ja"],
+        help_zh=spec.get("help_zh"), help_ja=spec.get("help_ja"),
+        options=spec.get("options"), min=spec.get("min"), max=spec.get("max"),
+    )
+
+
+def _backup_path_locked(session: Session, value: str) -> bool:
+    """备份目录在网页上只许留在 backend/backups 里（或者原样存回现在这个）。
+
+    服务多半是 root 跑的：放开的话，拿到任何一张 token 的人都能让它往机器上任意位置
+    建目录、写整本账的明文。指到外接盘、NAS 本来就要在服务器上先挂好盘，
+    顺手跑一句 tools.backup_dir 就行，那边还会当场试写"""
+    target = backup_dir_for(value)
+    home = (BASE_DIR / "backups").resolve()
+    if target.is_relative_to(home):
+        return False
+    try:
+        return target != backup_dir(session)
+    except ValueError:            # 现在存着的是一条解析不了的坏路径
+        return True
+
+
 @router.get("", response_model=list[SettingOut])
 def list_settings(session: Session = Depends(get_session), _: Member = Depends(current_member)):
     """连同 type / 取值范围 / 中日文说明一起给出去，面板照着渲染就行。"""
     # 一次取全：原来每一项各 get 一次，十几条设置就是十几个来回（每次开 App 都调）。
     # 没存过的那项用默认值 —— 和 settings_svc.get 同一个口径
     stored = {row.key: row.value_json for row in settings_svc.all_settings(session)}
-    out = []
-    for key, spec in SETTINGS_SPEC.items():
-        out.append(
-            SettingOut(
-                key=key,
-                value=stored[key] if key in stored else spec["default"],
-                type=spec["type"],
-                hidden=bool(spec.get("hidden")),
-                note_zh=spec["note_zh"],
-                note_ja=spec["note_ja"],
-                options=spec.get("options"),
-                min=spec.get("min"),
-                max=spec.get("max"),
-            )
-        )
-    return out
+    return [_out(key, stored[key] if key in stored else spec["default"])
+            for key, spec in SETTINGS_SPEC.items()]
 
 
 @router.put("/{key}", response_model=SettingOut)
@@ -140,6 +156,14 @@ def update_setting(
     if max_len is not None and any(len(v) > max_len for v in texts):
         raise AppError("text_too_long", f"{key} too long", key=key, limit=max_len)
 
+    if key == "backup_path" and _backup_path_locked(session, value):
+        # 给一句能整行拷去跑的命令
+        prefix = "docker compose exec nagaya " if os.getenv("NAGAYA_CONTAINER") == "1" else f"cd {BASE_DIR} && "
+        raise AppError(
+            "backup_path_locked", "backup_path can only be moved from the server", status=403,
+            command=f"{prefix}.venv/bin/python -m tools.backup_dir {shlex.quote(value)}",
+        )
+
     # 留痕：余数归谁、兜底规则、默认垫付人这些一改，之后每一笔都换一种分法。
     # set_ 自己 commit，审计那一行跟着它一起进库
     audit.config(
@@ -147,8 +171,4 @@ def update_setting(
         {"key": key, "value": settings_svc.get(session, key)}, {"key": key, "value": value},
     )
     settings_svc.set_(session, key, value)
-    return SettingOut(
-        key=key, value=value, type=spec["type"], hidden=bool(spec.get("hidden")),
-        note_zh=spec["note_zh"], note_ja=spec["note_ja"],
-        options=spec.get("options"), min=spec.get("min"), max=spec.get("max"),
-    )
+    return _out(key, value)

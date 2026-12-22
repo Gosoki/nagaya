@@ -69,7 +69,7 @@ class MemberIn(SQLModel):
     #: 离家模式。和入住/搬走日一样谁都能切：人在老家多半不会自己打开 app 去开
     away: Optional[bool] = None
     password: Optional[str] = None
-    #: 改自己的密码时要先验一遍旧的。手机放桌上被人顺手改掉，自己就进不来了
+    #: 改自己的密码、登录名时要先验一遍旧的。手机放桌上被人顺手改掉，自己就进不来了
     old_password: Optional[str] = None
 
     @field_validator("name", "display_name")
@@ -93,6 +93,11 @@ class CategoryIn(SQLModel):
     same_as_last: Optional[bool] = None
 
 
+class CategoryPatch(CategoryIn):
+    #: 备注是从哪句改起的（errors.refuse_stale）
+    was: Optional[str] = None
+
+
 class CategoryOut(SQLModel):
     id: int
     name: str
@@ -111,6 +116,11 @@ class MemoIn(SQLModel):
     title: Optional[str] = None
     body: Optional[str] = None
     display_order: Optional[OrderNo] = None
+
+
+class MemoPatch(MemoIn):
+    #: 这一格（一次只改名字或者内容）是从哪句改起的（errors.refuse_stale）
+    was: Optional[str] = None
 
 
 class MemoOut(SQLModel):
@@ -184,8 +194,24 @@ class EntryOut(SQLModel):
     created_at: dt.datetime
     updated_at: dt.datetime
     version: int
+    #: 「逐笔轮转」时这一笔的轮转种子（Entry.rotation，没存的已经换成序号）。编辑页的预览照它算
+    rotate_seed: int
     #: 分摊快照 {member_id: 日元}。**这才是钱的真相**，规则只是为了还原界面
     shares: dict[str, int]
+
+
+class EntryChange(SQLModel):
+    field: str
+    #: shares 是 {member_id: 日元}，只含变了的人；其余是那个字段原来 / 现在的值
+    before: Any = None
+    after: Any = None
+
+
+class EntryHistoryItem(SQLModel):
+    at: dt.datetime
+    member_id: Optional[int]
+    action: str
+    changes: list[EntryChange]
 
 
 class StatementOut(SQLModel):
@@ -213,8 +239,13 @@ class SettingOut(SQLModel):
     #: 通用面板里不渲染它 —— 有专门的卡片管（比如 App 名字和图标）。
     #: 仍然照常返回：那张卡片要读它的值
     hidden: bool = False
+    #: 设置页放哪一组：entry / split / check / backup
+    group: str
     note_zh: str
     note_ja: str
+    #: 一句话讲不完的，点「更多」才展开
+    help_zh: Optional[str] = None
+    help_ja: Optional[str] = None
     options: Optional[list[Any]] = None
     min: Optional[int] = None
     max: Optional[int] = None
@@ -232,6 +263,12 @@ class ConfirmIn(SQLModel):
 
     # true 会被当成 1：「确认已完成」就记成一笔 ¥1 的转账
     _amount_not_bool = field_validator("amount", "expect_left", mode="before")(_no_bool_amount)
+
+
+class ReviewAckIn(SQLModel):
+    """「待核对」里的一条点了「没问题」。key 是账单上那一条自带的"""
+
+    key: str
 
 
 class CarryIn(SQLModel):

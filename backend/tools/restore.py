@@ -354,7 +354,8 @@ def main(argv: list[str]) -> None:
         con.close()
         if row:
             # value_json 存的是 JSON，直接印会带一对引号
-            print(f"注意：备份目录跟着回滚成了 {json.loads(row[0])} —— 不对的话去设置里改回来。")
+            print(f"注意：备份目录跟着回滚成了 {json.loads(row[0])} "
+                  "—— 不对的话用 python -m tools.backup_dir <目录> 改回来。")
     except sqlite3.Error:
         pass
     print(

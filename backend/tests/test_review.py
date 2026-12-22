@@ -2,6 +2,7 @@
 
 要钉死的是**只标不改**：标出来的账一个数字都不许变，也不许拦出账；
 以及每一样「不该报」的那半 —— 挂错的签会让人对这块提示视而不见。
+点过「没问题」的全屋都不再列，那笔账一改又要重新出来。
 """
 
 from __future__ import annotations
@@ -10,7 +11,8 @@ import datetime as dt
 
 from sqlmodel import Session, select
 
-from app.models import Category, EntryKind, EntryShare, Member
+from app.auth import make_token
+from app.models import Category, Entry, EntryKind, EntryShare, Member
 from app.services import settings as settings_svc
 from app.services.bill import build_bill, cut_statement
 from app.services.ledger import balances, create_entry, delete_entry, update_entry
@@ -30,6 +32,13 @@ def _review(session: Session) -> dict:
     return build_bill(session, None)["review"]
 
 
+def _dup(x: Entry, y: Entry) -> dict:
+    return {"key": f"dup:{x.id}:v{x.version}:{y.id}:v{y.version}", "a": x.id, "b": y.id}
+
+
+NOTHING = {"membership_gaps": [], "possible_duplicates": [], "outliers": [], "share_edits": []}
+
+
 # ------------------------------------------------- 参与人和在籍日对不上（#1）
 
 
@@ -46,7 +55,7 @@ def test_a_late_move_out_flags_the_draft_entries_still_charging_them(session: Se
     session.commit()
 
     gaps = _review(session)["membership_gaps"]
-    assert gaps == [{"entry_id": after.id, "member_id": c.id, "type": "left_but_charged", "share": 1_000}]
+    assert gaps == [{"key": f"gap:{after.id}:v{after.version}:{c.id}:left_but_charged", "entry_id": after.id, "member_id": c.id, "type": "left_but_charged", "share": 1_000}]
     assert before.id not in {g["entry_id"] for g in gaps}, "搬走之前的账本来就该算他"
     # 只标不改：那一笔的分摊一分没动
     shares = dict(session.exec(
@@ -65,7 +74,7 @@ def test_a_late_move_in_flags_the_draft_entries_that_left_them_out(session: Sess
     session.commit()
 
     assert _review(session)["membership_gaps"] == [
-        {"entry_id": e.id, "member_id": d.id, "type": "joined_not_charged", "share": 0}
+        {"key": f"gap:{e.id}:v{e.version}:{d.id}:joined_not_charged", "entry_id": e.id, "member_id": d.id, "type": "joined_not_charged", "share": 0}
     ]
 
 
@@ -95,9 +104,7 @@ def test_issued_bills_carry_no_review(session: Session, members) -> None:
     st = cut_statement(session, actor_id=a.id)
     issued = build_bill(session, st)
     assert issued["review"] is None and issued["opening_drift"] is None
-    assert build_bill(session, None)["review"] == {
-        "membership_gaps": [], "possible_duplicates": [], "outliers": []
-    }
+    assert build_bill(session, None)["review"] == NOTHING
 
 
 # ----------------------------------------------------------- 疑似重复（#17）
@@ -116,7 +123,7 @@ def test_the_same_receipt_from_two_phones_is_flagged_whoever_paid(session: Sessi
                  amount=4_200, payer_id=a.id, category_id=food.id)            # 隔了三天：不算
     create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=4_201,
                  payer_id=a.id, category_id=food.id)                          # 金额不同
-    assert _review(session)["possible_duplicates"] == [{"a": x.id, "b": y.id}]
+    assert _review(session)["possible_duplicates"] == [_dup(x, y)]
     # 只标不删：账照样都在
     assert len(build_bill(session, None)["members"]) == 3
     assert build_bill(session, None)["entry_count"] == 4
@@ -146,7 +153,7 @@ def test_a_transfer_recorded_by_both_sides_is_flagged(session: Session, members)
                      payer_id=b.id, to_member_id=a.id)
     create_entry(session, actor_id=a.id, kind=EntryKind.settlement, on=SEP, amount=5_000,
                  payer_id=a.id, to_member_id=b.id)
-    assert _review(session)["possible_duplicates"] == [{"a": x.id, "b": y.id}]
+    assert _review(session)["possible_duplicates"] == [_dup(x, y)]
 
 
 def test_help_buys_for_two_different_people_are_not_duplicates(session: Session, members) -> None:
@@ -154,10 +161,10 @@ def test_help_buys_for_two_different_people_are_not_duplicates(session: Session,
     按分类分组的话所有帮买挤在一组里，这种就会被问「是不是记了两遍」。"""
     a, b, c = members
 
-    def help_buy(actor: Member, for_: Member) -> int:
+    def help_buy(actor: Member, for_: Member) -> Entry:
         return create_entry(session, actor_id=actor.id, kind=EntryKind.expense, on=SEP, amount=680,
                             payer_id=a.id, member_ids=[for_.id],
-                            rule={"mode": "ratio", "weights": {str(for_.id): 1}}).id
+                            rule={"mode": "ratio", "weights": {str(for_.id): 1}})
 
     for_b, _ = help_buy(a, b), help_buy(a, c)
     bill = build_bill(session, None)
@@ -165,12 +172,12 @@ def test_help_buys_for_two_different_people_are_not_duplicates(session: Session,
     assert bill["review"]["possible_duplicates"] == []
     # 真记重的样子：B 自己又记了一笔「A 替我买」—— 帮的是同一个人，照样要报
     again = help_buy(b, b)
-    assert _review(session)["possible_duplicates"] == [{"a": for_b, "b": again}]
+    assert _review(session)["possible_duplicates"] == [_dup(for_b, again)]
 
 
 def test_duplicates_ignore_fixed_costs_income_and_billed_entries(session: Session, members) -> None:
     """固定费那一行有「另有 N 笔」；收入不查；**只看草稿** —— 出过账的那笔不会被配上，
-    否则挂错的签永远消不掉（没有「这不是重复」可点）。"""
+    出过账的已经发给大家了，挂上去只是噪音。"""
     a, *_ = members
     rent, food = _cat(session, "房租", monthly=True), _cat(session, "伙食")
     create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=4_200,
@@ -330,7 +337,125 @@ def test_prev_statement_id_is_the_latest_bill_or_zero(client, auth, session, mem
     st = cut_statement(session, actor_id=a.id)
     body = client.get("/api/bill", headers=auth).json()
     assert body["prev_statement_id"] == st.id
-    assert body["review"] == {"membership_gaps": [], "possible_duplicates": [], "outliers": []}
+    assert body["review"] == NOTHING
     assert body["opening_drift"] is None
     issued = client.get(f"/api/statements/{st.id}/bill", headers=auth).json()
     assert issued["review"] is None
+
+
+# ------------------------------------------------- 点「没问题」收走（全屋共享）
+
+
+def _as(m: Member) -> dict[str, str]:
+    return {"Authorization": f"Bearer {make_token(m)}"}
+
+
+def test_ack_hides_it_for_everyone_until_that_entry_changes(client, session, members) -> None:
+    a, b, _ = members
+    food = _cat(session, "伙食")
+    x, y = (create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=4_200,
+                         payer_id=a.id, category_id=food.id) for _ in range(2))
+
+    def listed(m: Member) -> list[str]:
+        return [d["key"] for d in client.get("/api/bill", headers=_as(m)).json()["review"]["possible_duplicates"]]
+
+    def ack(m: Member, key: str) -> int:
+        return client.post("/api/review/ack", headers=_as(m), json={"key": key}).status_code
+
+    [key] = listed(a)
+    assert ack(a, key) == 204
+    assert listed(a) == listed(b) == [], "一个人看过，全屋都不再列"
+    assert ack(b, key) == 204, "别人已经点过了，再点一次不是错"
+
+    undo = lambda: client.delete("/api/review/ack", headers=_as(b), params={"key": key}).status_code  # noqa: E731
+    assert undo() == 204 and listed(a) == [key]
+    assert undo() == 204, "撤销连点两下"
+
+    # 改一下那笔账：旧的确认作废，重新列出来；拿着旧 key 的手机不许替人确认没看过的数
+    ack(a, key)
+    update_entry(session, y, actor_id=b.id, version=y.version, fields={"title": "便当"})
+    [fresh] = listed(a)
+    assert fresh != key
+    r = client.post("/api/review/ack", headers=_as(a), json={"key": key})
+    assert (r.status_code, r.json()["code"]) == (404, "not_found")
+    assert client.post("/api/review/ack", json={"key": fresh}).status_code == 401
+
+
+# --------------------------------------------------------- 别人改了分法
+
+
+def test_a_changed_split_is_shown_only_to_the_one_who_pays_more(client, session, members) -> None:
+    """真账里发生过：C 把一笔日用的分法改了，A 多担 120 円，一直到月底都没人告诉他。"""
+    a, b, c = members
+    food = _cat(session, "伙食")
+    even = {"mode": "ratio", "weights": {str(m.id): 1 for m in members}}
+    e = create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=1_800,
+                     payer_id=a.id, category_id=food.id, rule=even)
+
+    def edits(m: Member) -> list[dict]:
+        return client.get("/api/bill", headers=_as(m)).json()["review"]["share_edits"]
+
+    def edit(who: Member, rule: dict | None = None, **fields) -> None:
+        update_entry(session, e, actor_id=who.id, version=e.version, fields=fields, rule=rule)
+
+    edit(c, amount_jpy=3_000)
+    assert edits(a) == edits(b) == [], "只改金额不报"
+
+    edit(c, even | {"adjustments": {str(c.id): -300}})
+    [got] = edits(a)
+    assert (got["key"], got["entry_id"], got["by"], got["before"], got["after"]) == (
+        f"split:{e.id}:v{e.version}:{a.id}", e.id, c.id, 1_000, 1_100), "按现在的金额套旧分法比"
+    assert edits(c) == [], "少担了的、自己动手改的，不报"
+    assert [x["key"] for x in edits(b)] == [f"split:{e.id}:v{e.version}:{b.id}"]
+
+    # 别人那条不归我点；点了我自己的，不影响他还看得见他的
+    assert client.post("/api/review/ack", headers=_as(b), json={"key": got["key"]}).status_code == 404
+    assert client.post("/api/review/ack", headers=_as(a), json={"key": got["key"]}).status_code == 204
+    assert edits(a) == [] and len(edits(b)) == 1
+
+    # 之后只改标题：又列出来，但「谁、什么时候」还是改分法那一次的
+    edit(b, title="便当")
+    [again] = edits(a)
+    assert (again["by"], again["at"]) == (c.id, got["at"])
+
+    settings_svc.set_(session, "share_edit_min_yen", 101)
+    assert edits(a) == []
+    settings_svc.set_(session, "share_edit_min_yen", 0)
+    assert edits(a) == [], "0 ＝ 关"
+    settings_svc.set_(session, "share_edit_min_yen", 100)
+
+    edit(a, even | {"adjustments": {str(c.id): -600}})
+    assert edits(a) == [], "最后改分法的是他自己"
+    assert [x["by"] for x in edits(b)] == [a.id]
+    edit(c, even)
+    assert edits(a) == edits(b) == [], "改回原样"
+
+
+def test_someone_easing_my_own_raise_is_not_blamed_for_it(client, session, members) -> None:
+    """A 自己说多担，B 后来帮他减了一点：原来从建账时算起，说成是 B 让 A 多担了 3,800"""
+    a, b, _ = members
+    rule = lambda n: {"mode": "ratio", "weights": {str(m.id): 1 for m in members}, "adjustments": {str(a.id): n}}  # noqa: E731
+    e = create_entry(session, actor_id=b.id, kind=EntryKind.expense, on=SEP, amount=9_000, payer_id=b.id,
+                     category_id=_cat(session, "伙食").id, rule=rule(0))
+
+    def edit(who: Member, n: int) -> list[dict]:
+        update_entry(session, e, actor_id=who.id, version=e.version, fields={}, rule=rule(n))
+        return client.get("/api/bill", headers=_as(a)).json()["review"]["share_edits"]
+
+    assert edit(a, 6_000) == []
+    assert edit(b, 5_700) == [], "比他自己定的少，不提"
+    [got] = edit(b, 6_600)
+    assert (got["by"], got["before"], got["after"]) == (b.id, 7_000, 7_400), "从他自己最后定的那份算起"
+
+
+def test_no_share_edits_for_transfers_or_old_exact_splits_that_no_longer_fit(session, members) -> None:
+    """转账改金额时规则跟着变，那不是改分法；定额的老账连金额也改了，旧分法套不上，不比也不许炸。"""
+    a, b, c = members
+    t = create_entry(session, actor_id=a.id, kind=EntryKind.settlement, on=SEP, amount=1_000,
+                     payer_id=a.id, to_member_id=b.id)
+    update_entry(session, t, actor_id=a.id, version=t.version, fields={"amount_jpy": 9_000})
+    e = create_entry(session, actor_id=a.id, kind=EntryKind.expense, on=SEP, amount=1_000, payer_id=a.id,
+                     rule={"mode": "exact", "exact": {str(a.id): 1_000, str(b.id): 0, str(c.id): 0}})
+    update_entry(session, e, actor_id=a.id, version=e.version, fields={"amount_jpy": 9_000},
+                 rule={"mode": "ratio", "weights": {str(b.id): 1}})
+    assert build_bill(session, None, viewer_id=b.id)["review"]["share_edits"] == []

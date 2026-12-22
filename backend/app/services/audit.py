@@ -21,13 +21,59 @@ from app.models import AuditLog, Entry, EntryShare, now_utc
 
 def entry_snapshot(entry: Entry, shares: dict[str, int]) -> dict[str, Any]:
     """一笔账的快照：字段本身，加上每人分摊多少（键是字符串形式的成员 id，放在最后）。"""
-    return entry.model_dump(mode="json") | {"shares": shares}
+    # 轮转种子不进快照：老快照里没有这个键，进了的话出过账的单子会全被判成「改过了」。
+    # 它的结果（每人多少円）就在 shares 里
+    return entry.model_dump(mode="json", exclude={"rotate_seed"}) | {"shares": shares}
 
 
 def snapshot(session: Session, entry: Entry) -> dict[str, Any]:
     """从库里取这笔账此刻的分摊，拍一张快照。"""
     shares = session.exec(select(EntryShare).where(EntryShare.entry_id == entry.id)).all()
     return entry_snapshot(entry, {str(s.member_id): s.amount_jpy for s in shares})
+
+
+#: 改动记录里列给人看的字段。version / updated_at 每动一次都变，statement_id 是出账打上的，都不是人改的
+_HISTORY_FIELDS = ("amount_jpy", "payer_id", "to_member_id", "category_id", "date", "title", "note", "kind")
+
+
+def entry_history(session: Session, entry_id: int) -> list[dict[str, Any]]:
+    """这笔账谁在什么时候改了什么，从旧到新。记下那一条 changes 是空的；
+    改动里一样看得见的都没有（只动了 version 之类）的不列。"""
+    rows = session.exec(
+        select(AuditLog)
+        .where(
+            AuditLog.target_table == "entry",
+            AuditLog.target_id == entry_id,
+            AuditLog.action.in_(["create", "update", "delete", "restore"]),
+        )
+        .order_by(AuditLog.id)
+    )
+    out = []
+    for a in rows:
+        changes = []
+        if a.action == "update":
+            changes = _changes(a.before_json or {}, a.after_json or {})
+            if not changes:
+                continue
+        elif a.action != "create":
+            gone = a.action == "delete"
+            changes = [{"field": "deleted", "before": not gone, "after": gone}]
+        out.append({"at": a.at, "member_id": a.member_id, "action": a.action, "changes": changes})
+    return out
+
+
+def _changes(was: dict[str, Any], now: dict[str, Any]) -> list[dict[str, Any]]:
+    out = [
+        {"field": f, "before": was.get(f), "after": now.get(f)}
+        for f in _HISTORY_FIELDS if was.get(f) != now.get(f)
+    ]
+    old, new = was.get("shares") or {}, now.get("shares") or {}
+    # 没有那一行和担 0 是一回事
+    moved = [m for m in dict.fromkeys([*old, *new]) if old.get(m, 0) != new.get(m, 0)]
+    if moved:
+        out.append({"field": "shares", "before": {m: old.get(m, 0) for m in moved},
+                    "after": {m: new.get(m, 0) for m in moved}})
+    return out
 
 
 def write(
