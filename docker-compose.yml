@@ -20,8 +20,7 @@ services:
     user: "${NAGAYA_UID:-0}:${NAGAYA_GID:-0}"
     ports:
       - "${NAGAYA_PORT:-8000}:8000"
-    # 日志按大小轮转。json-file 默认不轮转，而健康检查每 30 秒就记一行访问日志，
-    # 放着不管半年能涨到几百 MB
+    # 日志按大小轮转。json-file 默认不轮转，每个请求都记一行，放着不管会一直涨
     logging:
       driver: json-file
       options:
@@ -35,6 +34,7 @@ services:
     volumes:
       # 账本、签名密钥（.secret）、表结构升级前的快照 —— 和裸机部署是同一个目录
       - ./backend/data:/app/backend/data
-      # 每天的备份。设置里的备份目录默认就是容器里的这个位置；
-      # 改到别处（NAS 的另一个共享目录）的话，在这儿再挂一行，容器里的路径和设置里填的一样
+      # 每天的备份，默认就在容器里的这个位置。
+      # 换到别处（NAS 的另一个共享目录）：在这儿再挂一行、docker compose up -d，然后
+      # docker compose exec nagaya .venv/bin/python -m tools.backup_dir <容器里的那个路径>
       - ./backend/backups:/app/backend/backups

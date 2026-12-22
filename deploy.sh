@@ -4,8 +4,8 @@
 #   bash deploy.sh            直接装在 Linux 上（Debian / Ubuntu 的 LXC、虚拟机或裸机，root，systemd）
 #   bash deploy.sh --docker   用 Docker 起（NAS、或者任何装了 Docker 的机器，Mac 也行）
 #
-# 直接装：装 uv（自带独立 Python）→ 装后端依赖 → 装 Node（系统里没有或太旧才装，放在项目的
-#   .tools/ 里，不碰系统）→ 打包前端 → 生成 systemd 服务并启动 → 真去打一次接口确认活着。
+# 直接装：装 Node（系统里没有或太旧才装，放在项目的 .tools/ 里，不碰系统）→ 打包前端 →
+#   装 uv（自带独立 Python）→ 装后端依赖 → 生成 systemd 服务并启动 → 真去打一次接口确认活着。
 # Docker：打镜像（Node 和 Python 都在镜像里）→ docker compose up。账本和备份挂在宿主机的
 #   backend/data、backend/backups（和直接装是同一个位置），删容器不会删它们。
 #
@@ -14,7 +14,8 @@
 # NAGAYA_YES=1）时全用默认；`sudo PORT=9001 bash deploy.sh` 预设端口（变量写在 sudo 后面，
 # 写在前面会被 sudo 清掉；--docker 不用 sudo）。
 #
-# 幂等：任何一步失败立刻停下并说清楚，修完重跑就行，不会留半成品。
+# 幂等：任何一步失败立刻停下并说清楚，修完重跑就行。新前端先打在 dist/pwa.next，
+#   别的都就绪了、重启服务的前一步才换上去 —— 半路失败的话，手机上用的还是原来那版。
 # 升级：`git pull && bash deploy.sh`（Docker 就加 --docker）—— 不问问题、不碰账本；
 #   表结构变了开机自动升级（升之前在 backend/data/ 里留一份 before-migrate-*.db 快照）。
 # 路径全部由脚本自身位置推导，仓库克隆到哪都行。
@@ -54,7 +55,8 @@ cleanup() {
   [ -n "$TMP" ] && rm -rf "$TMP"
   if [ "$rc" != 0 ] && [ "$STOPPED" = 1 ]; then
     if systemctl start "$SVC" 2>/dev/null; then
-      printf '⚠ 部署半路失败了；服务是这一趟停掉的，已经按原样起回来了（跑的还是旧版）\n' >&2
+      # 后端代码 git pull 那一下就已经是新的了，起回来跑的是它，不是「旧版」
+      printf '⚠ 部署半路失败了；服务是这一趟停掉的，已经替你起回来了（后端是现在目录里这份代码，前端没换上的话还是原来那版）。修好上面的问题再重跑\n' >&2
     else
       printf '⚠ 部署半路失败了，而且服务现在是停着的：修好上面的问题再重跑，或者 systemctl start %s\n' "$SVC" >&2
     fi
@@ -99,51 +101,10 @@ nobody() {
   [ "$(pyrun -c 'import sqlite3; c = sqlite3.connect("file:data/nagaya.db?mode=ro", uri=True); print(1 if c.execute("select count(*) from member").fetchone()[0] == 0 else 0)' 2>/dev/null </dev/null || echo 0)" = 1 ]
 }
 
-# 看一眼（给了参数就改成它）备份目录：能不能建、能不能写、是不是落在对外发的前端目录里。
-# 输出「OK<TAB>绝对路径」或「BAD<TAB>原值<TAB>原因」
+# 看一眼（给了参数就改成它）备份目录，查什么、改什么都在 backend/tools/backup_dir.py。
+# 输出「OK<TAB>绝对路径」或「BAD<TAB>原值<TAB>原因」。退出码 2 ＝ 目录用不了，不算脚本出错
 backup_check() {
-  pyrun - "$@" <<'PYEOF'
-import sys
-from pathlib import Path
-from sqlmodel import Session
-from app.db import engine
-from app.services import backup as backup_svc
-from app.services import settings as settings_svc
-
-import os
-
-web = (Path.cwd().parent / "frontend").resolve()
-in_docker = os.environ.get("NAGAYA_CONTAINER") == "1"   # Dockerfile 里设的：是跑在 nagaya 的镜像里
-with Session(engine) as s:
-    raw = sys.argv[1] if len(sys.argv) > 1 else str(settings_svc.get(s, "backup_path"))
-    try:
-        target = backup_svc.resolve_backup_path(raw)
-        # 备份是整本账的明文：不许落在前端目录下面（那个目录整个对外发）
-        if target == web or target.is_relative_to(web):
-            raise ValueError("不能放在 frontend/ 下面（那个目录整个对外发）")
-        # 服务是 ProtectSystem=full 跑的：这几处对它是只读的，备份会天天失败
-        if not in_docker and any(target.is_relative_to(p) for p in ("/usr", "/etc", "/boot", "/efi")):
-            raise ValueError("不能放在 /usr、/etc、/boot 下面（服务对那里没有写权限）")
-        # **只建最后一级**（和备份服务自己一样）：外接盘、NAS 没挂上的时候，
-        # 整条路径建到本机系统盘上、报一句「好了」—— 备份从此悄悄写在错的盘上
-        created = not target.exists()
-        target.mkdir(exist_ok=True)
-        if created:
-            target.chmod(0o700)
-        # 容器里：这个目录得是挂出来的（和容器根目录不在同一个设备上），不然删容器备份就没了
-        if in_docker and os.stat(target).st_dev == os.stat("/").st_dev:
-            raise ValueError("这个目录没挂到宿主机上（docker-compose.yml 里加一行 volumes），删容器就没了")
-        probe = target / ".nagaya-write-test"
-        probe.write_text("ok")
-        probe.unlink()
-    except Exception as e:  # noqa: BLE001
-        print(f"BAD\t{raw}\t{e}")
-        sys.exit(0)
-    if len(sys.argv) > 1:
-        # 相对路径原样存（./backups）：换台机器、挪了仓库也还指着仓库里的那个目录
-        settings_svc.set_(s, "backup_path", raw if not Path(raw).expanduser().is_absolute() else str(target))
-    print(f"OK\t{target}")
-PYEOF
+  pyrun -m tools.backup_dir "$@" </dev/null || [ $? = 2 ]
 }
 
 # 问要不要搬旧账本，要的话把那份备份按恢复工具认的名字放好，回显它的名字（不要就回显空）
@@ -260,7 +221,7 @@ deploy_docker() {
       say "⚠ 账本里记着的备份目录在容器里用不了（$(printf '%s' "$bk" | cut -f2)），改回 backend/backups"
       bk="$(backup_check ./backups)"
     else
-      say "⚠ 现在设的备份目录用不了：$(printf '%s' "$bk" | cut -f2-) —— 没替你改，去「设置 → 备份」看一眼"
+      say "⚠ 现在设的备份目录用不了：$(printf '%s' "$bk" | cut -f2-) —— 没替你改，要换：docker compose exec nagaya .venv/bin/python -m tools.backup_dir <容器里的路径>"
     fi
   fi
 
@@ -270,9 +231,10 @@ deploy_docker() {
   say ""
   say "✅ 部署完成 → http://${ip:-<这台机器的IP>}:${PORT}"
   say ""
-  say "   手机：Safari 打开上面的地址 → 登录 → 更多 → 设置 → 最底下「添加到主屏幕」照着做。"
+  say "   手机：Safari 打开上面的地址 → 登录 → 设置 → 最底下「添加到主屏幕」照着做。"
   say "   账本：$BACKEND/data     备份：$BACKEND/backups（每天自动一份）"
-  say "         想把备份放到 NAS 的别的共享目录：在 docker-compose.yml 里再挂一个目录，设置里填容器里的路径。"
+  say "         想把备份放到 NAS 的别的共享目录：在 docker-compose.yml 里再挂一个目录，docker compose up -d，"
+  say "         然后 docker compose exec nagaya .venv/bin/python -m tools.backup_dir <容器里的路径>"
   say "   ⚠ 这是局域网里的 http；出门在外要用，前面套一层 HTTPS，见 README「HTTPS」。"
   say ""
   say "   日志: docker compose logs -f     重启: docker compose restart"
@@ -342,7 +304,9 @@ if [ "${#need[@]}" -gt 0 ]; then
 fi
 
 # ---- Node + 打包前端（**先做这一段**：下载、装依赖、打包是最容易半路失败的，
-#      做在前面的话，失败时后端和正在跑的服务一点都没动过）-------------------------------
+#      做在前面的话，失败时后端和正在跑的服务一点都没动过。打在 dist/pwa.next：
+#      正在跑的服务直接发 dist/pwa，原地打的话先清空再写，打包失败、或者后面装依赖失败，
+#      手机上就是白屏、或者新前端配着还没重启的旧后端）-------------------------------
 TOOLS="$APP/.tools"
 export PATH="$TOOLS/node/bin:$PATH"
 node_ok() {
@@ -388,13 +352,13 @@ fi
 say "→ 打包前端 …"
 # 打包的进度一屏一屏地刷，只在失败时才摆出来
 BUILD_LOG="$(mktemp)"
-if ! npm run build --silent > "$BUILD_LOG" 2>&1; then
+if ! npm run build --silent -- --outDir dist/pwa.next --emptyOutDir > "$BUILD_LOG" 2>&1; then
   tail -40 "$BUILD_LOG"
   die "前端打包失败（上面是最后几十行）"
 fi
 rm -f "$BUILD_LOG"
-[ -f dist/pwa/index.html ] || die "前端没打包出来（frontend/dist/pwa/index.html 不在）"
-say "✔ 前端打包好了"
+[ -f dist/pwa.next/index.html ] || die "前端没打包出来（frontend/dist/pwa.next/index.html 不在）"
+say "✔ 前端打包好了（还没换上）"
 
 # ---- uv + Python + 后端依赖 ----------------------------------------------------------
 export PATH="$HOME/.local/bin:$PATH"
@@ -456,7 +420,7 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=$BACKEND/run.sh
 Restart=always
 RestartSec=5
-# 只写自己的 data/ 和备份目录；备份目录能在设置里改到任何地方（外接盘、NAS 共享），
+# 只写自己的 data/ 和备份目录；备份目录能用 tools.backup_dir 指到任何地方（外接盘、NAS 共享），
 # 所以不收 ProtectHome、不收写权限 —— 收了的话备份会在某天悄悄开始失败
 NoNewPrivileges=true
 PrivateTmp=true
@@ -474,6 +438,12 @@ EOF
 systemctl daemon-reload
 systemctl enable "$SVC" >/dev/null 2>&1 || true
 systemctl reset-failed "$SVC" 2>/dev/null || true
+# 换上新前端：依赖、导入、unit 都就绪了，紧接着就重启。pwa.prev 只在这几行之间存在
+WEB="$FRONTEND/dist"
+rm -rf "$WEB/pwa.prev"
+if [ -d "$WEB/pwa" ]; then mv "$WEB/pwa" "$WEB/pwa.prev"; fi
+mv "$WEB/pwa.next" "$WEB/pwa"
+rm -rf "$WEB/pwa.prev"
 systemctl restart "$SVC"
 STOPPED=0                                        # 起过了：后面再失败就不关 cleanup 的事
 
@@ -507,7 +477,7 @@ if [ "$FIRST" = 1 ] || [ "$BK_STATE" = BAD ]; then
         ask BK_DIR "备份目录（回车用 backend/backups）" ""
         BK_DIR="${BK_DIR:-./backups}"
       else
-        ask BK_DIR "新的备份目录（回车＝先不改，之后去设置里改）" ""
+        ask BK_DIR "新的备份目录（回车＝先不改）" ""
         [ -n "$BK_DIR" ] || break
       fi
       BK="$(backup_check "$BK_DIR")"
@@ -518,11 +488,12 @@ if [ "$FIRST" = 1 ] || [ "$BK_STATE" = BAD ]; then
     BK="$(backup_check ./backups)"
   fi
 fi
+BK_CMD="cd $BACKEND && .venv/bin/python -m tools.backup_dir <目录>"
 if [ "${BK%%$'\t'*}" = OK ]; then
-  BACKUP_LINE="每天自动一份 → $(printf '%s' "$BK" | cut -f2)（份数、间隔在「系统设置」里改）"
+  BACKUP_LINE="每天自动一份 → $(printf '%s' "$BK" | cut -f2)（份数、间隔在「设置 → 备份」里改；换目录：${BK_CMD}）"
   say "✔ 备份目录：$(printf '%s' "$BK" | cut -f2)"
 else
-  BACKUP_LINE="⚠ 备份目录现在用不了（$(printf '%s' "$BK" | cut -f2)），去「设置 → 备份」改"
+  BACKUP_LINE="⚠ 备份目录现在用不了（$(printf '%s' "$BK" | cut -f2)）。盘没挂上就先挂好；要换：${BK_CMD}"
 fi
 
 first_account
@@ -532,9 +503,9 @@ IP="$(local_ip | head -1)"
 say ""
 say "✅ 部署完成 → http://${IP:-<这台机器的IP>}:${PORT}"
 say ""
-say "   手机：Safari 打开上面的地址 → 登录 → 更多 → 设置 → 最底下「添加到主屏幕」照着做。"
-say "         要改 App 的名字和图标，先在「应用设置」里改好再加（加的那一刻就定了）。"
-say "   室友：更多 → 设置 → 成员 → 加一个人（或者 ${ACCOUNT_HINT}）"
+say "   手机：Safari 打开上面的地址 → 登录 → 设置 → 最底下「添加到主屏幕」照着做。"
+say "         要改 App 的名字和图标，先在「设置」里改好再加（加的那一刻就定了）。"
+say "   室友：设置 → 成员 → 加一个人（或者 ${ACCOUNT_HINT}）"
 say "   备份：${BACKUP_LINE}"
 say "   ⚠ 这是局域网里的 http：出门在外要用、或者想要离线冷启动，前面套一层 HTTPS"
 say "     （Tailscale serve / Cloudflare Tunnel / Caddy），见 README「HTTPS」。"
