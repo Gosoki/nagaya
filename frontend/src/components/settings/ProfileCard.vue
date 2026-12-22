@@ -250,7 +250,7 @@ async function onFile(e: Event) {
       return
     }
     const saved = await auth.uploadAvatar(small)
-    meta.members = meta.members.map((m) => (m.id === saved.id ? saved : m))
+    meta.patch('members', saved)
   } catch (err) {
     $q.notify({ type: 'negative', message: errorText(err), timeout: 5000 })
   } finally {
@@ -261,7 +261,7 @@ async function onFile(e: Event) {
 async function removePhoto() {
   try {
     const saved = await auth.removeAvatar()
-    meta.members = meta.members.map((m) => (m.id === saved.id ? saved : m))
+    meta.patch('members', saved)
   } catch (err) {
     $q.notify({ type: 'negative', message: errorText(err), timeout: 5000 })
   }
@@ -284,7 +284,7 @@ async function save(patch: Record<string, unknown>): Promise<boolean> {
   try {
     const saved = await auth.updateMe(patch)
     // 头像和名字全站到处在用（账单、账目、分摊面板），本地那份也得跟上
-    meta.members = meta.members.map((m) => (m.id === saved.id ? saved : m))
+    meta.patch('members', saved)
     return true
   } catch (e) {
     $q.notify({ type: 'negative', message: errorText(e), timeout: 5000 })

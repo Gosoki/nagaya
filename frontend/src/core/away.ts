@@ -42,13 +42,27 @@ export function awayDropped(
   return away.filter((k) => (before[k] ?? 0) !== 0)
 }
 
+/** 分摊面板此刻从哪儿起步：起步规则的 JSON，和离家规则默认剔的人（null ＝ 离家规则不管这一笔） */
+export interface SeedState {
+  rule: string
+  away: string[] | null
+}
+
 /**
- * 分摊面板什么时候「整体重来、动过的也清掉」：起步规则换了内容，或者离家规则管不管这一笔变了
- * （null ＝ 不管：改旧账、不是支出、不是离家那一类）。**具体谁离家、谁在籍不进这把钥匙** ——
- * meta 重取时室友刚切了离家、日期挪过谁的入住日，人调好的比例不该被冲回默认
+ * 起步的东西变了，分摊面板要不要整体重来（重来时动过的也清掉）。
+ *
+ * - 起步规则换了内容（换到一个有自己分法的分类）：重来；
+ * - 没动过：跟着重来，屏幕上永远是「现在存下去会是什么样」；
+ * - **动过的**，只有「离家规则管不管这一笔」变了、而且切换前后真有人离家，才重来 ——
+ *   没人离家时进出伙食什么都没变，先点头像剔掉一个人、再选「伙食」，调好的不许冲回均分
+ *   （第九轮就错在这儿：把「管不管」当成换了规则，冲掉时一声不吭，存下去就是三个人平分）；
+ * - 动过的，只是离家名单变了（meta 重取时室友刚切了离家、日期挪过谁的入住日）：不动。
  */
-export function seedResetKey(base: Record<string, unknown> | null, away: string[] | null): string {
-  return `${JSON.stringify(base ?? null)}|${away !== null}`
+export function seedResets(prev: SeedState, next: SeedState, touched: boolean): boolean {
+  if (prev.rule !== next.rule) return true
+  if (!touched) return true
+  const switched = (prev.away === null) !== (next.away === null)
+  return switched && Boolean(prev.away?.length || next.away?.length)
 }
 
 /**

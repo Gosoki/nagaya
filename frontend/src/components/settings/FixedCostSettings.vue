@@ -167,7 +167,7 @@ const payerLabel = (c: Category) =>
 async function save(c: Category, patch: Record<string, unknown>): Promise<boolean> {
   try {
     const saved = await api.patch<Category>(`/api/categories/${c.id}`, patch)
-    meta.categories = meta.categories.map((x) => (x.id === saved.id ? saved : x))
+    meta.patch('categories', saved)
     return true
   } catch (e) {
     $q.notify({ type: 'negative', message: errorText(e), timeout: 5000 })

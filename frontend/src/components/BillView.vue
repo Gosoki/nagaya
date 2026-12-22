@@ -454,7 +454,7 @@
            「出账单」压在最底下的话每次都要先滚到底。
            **画在底栏里**（Teleport 到 .footer-slot），不自己 fixed 定位 ——
            理由见 AddEntryPage 那条：量底栏高度那套在首帧会量早一拍 -->
-      <Teleport to=".footer-slot">
+      <Teleport defer to=".footer-slot">
       <div class="actions">
         <q-btn
           outline

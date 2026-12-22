@@ -206,7 +206,7 @@ function saveCategory(c: Category, note: string) {
   }
   void saveTyped(key, note, async () => {
     const saved = await api.patch<Category>(`/api/categories/${c.id}`, { note })
-    meta.categories = meta.categories.map((x) => (x.id === c.id ? saved : x))
+    meta.patch('categories', saved)
   })
 }
 

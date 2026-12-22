@@ -35,8 +35,8 @@ beforeEach(() => {
 it('本机改过、别人又改回原值：再 load 回到服务器那份，缓存也跟上', async () => {
   const meta = useMeta()
   await meta.load()
-  // SettingsPanel.save 的写法：存成功后就地换本地数组
-  meta.settings = meta.settings.map((s) => (s.key === 'simplify_debts' ? { ...s, value: false } : s))
+  // SettingsPanel.save 的写法：存成功后就地换那一行
+  meta.patch('settings', { ...meta.settings[0]!, value: false })
   server = { simplify: true }   // 室友改回原值
   await meta.load()
   expect(meta.setting('simplify_debts', null)).toBe(true)
@@ -56,10 +56,21 @@ it('什么都没变：不换数组（不触发整页重画）', async () => {
 it('本机自己存成功（服务器也已是新值）：不换数组，缓存更新成新值', async () => {
   const meta = useMeta()
   await meta.load()
-  meta.settings = meta.settings.map((s) => (s.key === 'simplify_debts' ? { ...s, value: false } : s))
+  meta.patch('settings', { ...meta.settings[0]!, value: false })
   server = { simplify: false }
   const settings = meta.settings
   await meta.load()
   expect(meta.settings).toBe(settings)
+  expect(cached()).toBe(false)
+})
+
+it('load 还在路上时就地改了设置：旧响应回来不盖，重取一次拿到新值', async () => {
+  const meta = useMeta()
+  await meta.load()
+  const slow = meta.load()                                      // 这一发读到的还是 true
+  meta.patch('settings', { ...meta.settings[0]!, value: false })
+  server = { simplify: false }
+  await slow
+  expect(meta.setting('simplify_debts', null)).toBe(false)
   expect(cached()).toBe(false)
 })

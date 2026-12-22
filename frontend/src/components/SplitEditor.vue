@@ -13,7 +13,7 @@
   shares 为准**，两边靠共享 fixture 锁住不漂（SPEC §7.3）。
 -->
 <template>
-  <div>
+  <div ref="rootEl">
     <!-- 列头：比例 / 调整 / 应担 三件事摆在一排，一眼看得出它们的关系。
          调整额原来藏在下面一个折叠里，看不见它是加在比例结果之上的 -->
     <div class="head-row text-caption text-grey-6">
@@ -170,12 +170,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import type { Member } from 'src/api/types'
 import MemberAvatar from 'src/components/MemberAvatar.vue'
-import { awaySeed, seedResetKey } from 'src/core/away'
+import { awaySeed, seedResets } from 'src/core/away'
 import { SplitError, split } from 'src/core/split'
 import { seedToRatio } from 'src/core/seed'
 import { digitsOf, toHalfWidth } from 'src/digits'
@@ -278,20 +278,17 @@ watch(
 // 换了分类 → 换一套默认规则重来。touched 一并清掉，否则会把上一个分类的规则带过去。
 // **只认真正换了内容的**：categoryById 重算一次就会给出一个内容相同的新对象，
 // 按引用比的话，一次无关的成员刷新就能把用户调好的比例冲掉。
-// 离家规则管不管这一笔也算进去（core/away.seedResetKey）：从一个没规则的分类切到伙食，起步规则同是 null
+// 离家规则管不管这一笔、离家的是谁，也在这儿一起判：动过的什么时候保留见 core/away.seedResets
 watch(
-  () => seedResetKey(props.seedRule ?? null, props.away ?? null),
-  () => {
+  [
+    () => JSON.stringify(props.seedRule ?? null),
+    () => (props.away ? `:${props.away.join(',')}` : null),
+  ],
+  ([rule, away], [oldRule, oldAway]) => {
+    const names = (s: string | null) => (s === null ? null : s.slice(1).split(',').filter(Boolean))
+    if (!seedResets({ rule: oldRule, away: names(oldAway) }, { rule, away: names(away) }, touched.value)) return
     touched.value = false
     resetWeights()
-  },
-)
-// 离家的是谁变了（meta 重取时室友刚切了离家、日期挪过谁的入住日）：没动过的跟着重来，
-// **动过的不动** —— 和上面参与人变了是同一个规矩；提示由外面跟着改
-watch(
-  () => (props.away ?? []).join(','),
-  () => {
-    if (!touched.value) resetWeights()
   },
 )
 
@@ -477,6 +474,25 @@ function syncWheels() {
   })
 }
 watch([weights, () => props.members.length], syncWheels, { immediate: true, deep: true })
+
+/**
+ * **藏着的时候挂上来，轮子对不上。** 固定费那几行收着时这个面板已经挂载、但是 display:none，
+ * 写 scrollLeft 不生效；展开时又没有人再对一次 —— 房租三个人的比例全显示成灰的 0，
+ * 右边应担却是对的。所以盯着自己的宽度：从 0 变成有宽度的那一下，再对一次
+ */
+const rootEl = ref<HTMLElement | null>(null)
+let sizeWatcher: ResizeObserver | null = null
+onMounted(() => {
+  if (!rootEl.value || typeof ResizeObserver === 'undefined') return
+  let width = rootEl.value.offsetWidth
+  sizeWatcher = new ResizeObserver(() => {
+    const now = rootEl.value?.offsetWidth ?? 0
+    if (now && !width) syncWheels()
+    width = now
+  })
+  sizeWatcher.observe(rootEl.value)
+})
+onBeforeUnmount(() => sizeWatcher?.disconnect())
 
 /** 拨到哪一格就是哪一格，松手之前也一路跟着变（和调时间一个手感） */
 function onRoll(id: number, e: Event) {

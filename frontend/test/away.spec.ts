@@ -7,7 +7,7 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
-import { awayDropped, awaySeed, newEntryRule, seedResetKey } from '../src/core/away'
+import { awayDropped, awaySeed, newEntryRule, seedResets } from '../src/core/away'
 import { seedToRatio } from '../src/core/seed'
 import { split } from '../src/core/split'
 
@@ -91,17 +91,25 @@ describe('提示里列谁：只列真被剔掉的（awayDropped）', () => {
   })
 })
 
-describe('分摊面板什么时候整体重来（seedResetKey）', () => {
-  const base = { mode: 'ratio', weights: { '1': 1, '2': 1, '3': 1 } }
-  it('同一条起步规则，离家的人变了 / 没人离家变成有人离家：不重来（人调好的保留）', () => {
-    expect(seedResetKey(base, ['2'])).toBe(seedResetKey(base, ['2', '3']))
-    expect(seedResetKey(null, [])).toBe(seedResetKey(null, ['2']))
+describe('分摊面板什么时候整体重来（seedResets）', () => {
+  const none = 'null'
+  const rule = JSON.stringify({ mode: 'ratio', weights: { '1': 1, '2': 1, '3': 2 } })
+  it('没人离家：先剔掉一个人，再点「伙食」、从伙食切走、切到收入，调好的都留着', () => {
+    expect(seedResets({ rule: none, away: null }, { rule: none, away: [] }, true)).toBe(false)
+    expect(seedResets({ rule: none, away: [] }, { rule: none, away: null }, true)).toBe(false)
   })
-  it('起步规则同为 null，离家规则从不管变成管（从别的分类切到伙食）：重来', () => {
-    expect(seedResetKey(null, null)).not.toBe(seedResetKey(null, ['2']))
+  it('有人离家：进出伙食时动过的也重来（剔不剔他，两边起步不一样）', () => {
+    expect(seedResets({ rule: none, away: null }, { rule: none, away: ['2'] }, true)).toBe(true)
+    expect(seedResets({ rule: none, away: ['2'] }, { rule: none, away: null }, true)).toBe(true)
   })
-  it('起步规则换了：重来', () => {
-    expect(seedResetKey(base, null)).not.toBe(seedResetKey(null, null))
+  it('同一类里离家名单变了：动过的不动，没动过的跟着变', () => {
+    expect(seedResets({ rule: none, away: ['2'] }, { rule: none, away: ['2', '3'] }, true)).toBe(false)
+    expect(seedResets({ rule: none, away: [] }, { rule: none, away: ['2'] }, true)).toBe(false)
+    expect(seedResets({ rule: none, away: [] }, { rule: none, away: ['2'] }, false)).toBe(true)
+  })
+  it('起步规则换了内容：动没动过都重来', () => {
+    expect(seedResets({ rule: none, away: null }, { rule, away: null }, true)).toBe(true)
+    expect(seedResets({ rule, away: [] }, { rule: none, away: [] }, false)).toBe(true)
   })
 })
 

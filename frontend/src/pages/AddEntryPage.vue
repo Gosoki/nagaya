@@ -202,7 +202,7 @@
          「量出底栏高度再往上摆」那套在首帧会量早一拍（安全区还没生效），
          操作条整条沉进底栏 —— 头一次进应用正好撞上。放进底栏，位置由布局定，
          也不用再和它叠 1px 防发丝缝 -->
-    <Teleport to=".footer-slot">
+    <Teleport defer to=".footer-slot">
     <div v-show="!showMemo" class="actions">
       <div v-if="kind !== 'settlement' && splitDiff !== 0 && amount > 0" class="diff-line text-negative">
         {{ t('split.notBalanced', { n: formatYen(splitDiff) }) }}

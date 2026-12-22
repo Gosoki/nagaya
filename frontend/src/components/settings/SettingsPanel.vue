@@ -274,7 +274,7 @@ async function save(s: Setting, value: unknown) {
   try {
     const saved = await api.put<Setting>(`/api/settings/${s.key}`, { value })
     // 本地那份一起更新：meta.setting() 到处在用，不更新的话要等下次进 app 才生效
-    meta.settings = meta.settings.map((x) => (x.key === s.key ? saved : x))
+    meta.patch('settings', saved)
     failed.value = 0
   } catch (e) {
     failed.value += 1

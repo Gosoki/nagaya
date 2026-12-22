@@ -116,9 +116,30 @@ export const useMeta = defineStore('meta', () => {
    * 会把刚归档的分类、刚存的备注盖回旧的 —— 只认最后发出的那一发（和 ledger.refresh 同一个办法）
    */
   let seq = 0
+  /** 就地换过几次（见 patch）。load 的 GET 在路上时换过，回来的那份就是改之前的 */
+  let edits = 0
 
-  async function load() {
+  /**
+   * 存成功之后，把后端返回的那一行就地换进来，不必整份重取。
+   *
+   * **都走这儿，别自己 map 数组。** 在途的 load 回来时要知道「这期间换过」：
+   * 不然慢网下刚关掉的「算最少转账」，被一秒前发出去的旧响应又弹回开着 ——
+   * 库里是对的，人看着以为没存上，再点一次就真改错了
+   */
+  function patch(what: 'members', saved: Member): void
+  function patch(what: 'categories', saved: Category): void
+  function patch(what: 'settings', saved: Setting): void
+  function patch(what: 'members' | 'categories' | 'settings', saved: Member | Category | Setting): void {
+    edits += 1
+    if (what === 'members') members.value = members.value.map((x) => (x.id === (saved as Member).id ? (saved as Member) : x))
+    else if (what === 'categories') {
+      categories.value = categories.value.map((x) => (x.id === (saved as Category).id ? (saved as Category) : x))
+    } else settings.value = settings.value.map((x) => (x.key === (saved as Setting).key ? (saved as Setting) : x))
+  }
+
+  async function load(): Promise<void> {
     const my = ++seq
+    const mine = edits
     try {
       const [m, c, s] = await Promise.all([
         api.get<Member[]>('/api/members'),
@@ -128,6 +149,9 @@ export const useMeta = defineStore('meta', () => {
         api.get<Setting[]>('/api/settings'),
       ])
       if (my !== seq) return
+      // 路上就地换过：这份是改之前的，扔掉重取一次。不能只扔不取 ——
+      // 等着它的可能是「刚加了一个人」之后那一发，扔了新加的就不出现
+      if (mine !== edits) return load()
       const json = JSON.stringify({ m, c, s })
       // 服务器那份变了才写缓存
       if (json !== last) {
@@ -185,7 +209,7 @@ export const useMeta = defineStore('meta', () => {
     members, categories, settings,
     activeMembers, activeMembersSelfFirst, membersOn, byId, defaultPayerOn,
     dailyCategories, monthlyCategories, categoryById,
-    setting, load, useCached, forget,
+    setting, load, patch, useCached, forget,
     backupAlert, loadBackupAlert,
   }
 })

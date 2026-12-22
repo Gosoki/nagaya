@@ -195,7 +195,7 @@ async function save(m: Member, patch: Record<string, unknown>): Promise<boolean>
     // 还是旧的，在途的 /me 回来也会把刚改的盖回去
     const saved =
       auth.me?.id === m.id ? await auth.updateMe(patch) : await api.patch<Member>(`/api/members/${m.id}`, patch)
-    meta.members = meta.members.map((x) => (x.id === saved.id ? saved : x))
+    meta.patch('members', saved)
     // 在籍名单变了：谁付的、分摊、默认垫付人全跟着它走，整份重取
     await meta.load().catch(() => {})
     void checkGaps(saved)

@@ -495,7 +495,7 @@ async function turnOnSameAsLast(row: Row) {
   busy.value = true
   try {
     const saved = await api.patch<Category>(`/api/categories/${row.category_id}`, { same_as_last: true })
-    meta.categories = meta.categories.map((c) => (c.id === saved.id ? saved : c))
+    meta.patch('categories', saved)
     bills.monthlyWritten()       // 在这之前发出去的 /monthly 回来，没有「照上期」那颗按钮
     await load()
     $q.notify({ type: 'positive', timeout: 6000, message: t('monthly.sameAsLastOn', { name: row.name }) })
@@ -1037,7 +1037,7 @@ async function setPayer(row: Row, payerId: number) {
       const saved = await api.patch<Category>(`/api/categories/${row.category_id}`, {
         default_payer_id: payerId,
       })
-      meta.categories = meta.categories.map((c) => (c.id === saved.id ? saved : c))
+      meta.patch('categories', saved)
       row.default_payer_id = payerId
     }
 
