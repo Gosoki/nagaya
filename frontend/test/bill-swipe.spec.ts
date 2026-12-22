@@ -8,7 +8,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it } from 'vitest'
 
-import { useBillSwipe } from '../src/composables/billSwipe'
+import { fromLeftEdge, useBillSwipe } from '../src/composables/billSwipe'
 import { useBills } from '../src/stores/bills'
 
 type BillTab = 'draft' | 'current'
@@ -39,5 +39,22 @@ describe('账单两页左右滑', () => {
 
   it('正翻着某一张旧账单，照样能划回未出账 —— 旧账单不是一页，是「已出账」里的一张', () => {
     expect(swipeFrom('current', 'right', 3)).toBe('draft')
+  })
+})
+
+describe('左边缘起手的右滑留给系统的「返回」', () => {
+  // clientX 是松手时的位置，distance 不带正负 —— 都按 Quasar 给的来
+  const at = (direction: string, clientX: number, x: number) => ({
+    direction, distance: { x }, evt: { changedTouches: [{ clientX }] } as unknown as Event,
+  })
+  it('从 10px 处右滑：不翻', () => {
+    const bills = useBills()
+    bills.tab = 'current'
+    useBillSwipe()(at('right', 110, 100))
+    expect(bills.tab).toBe('current')
+  })
+  it('从中间右滑、从边缘往左滑，都照常翻', () => {
+    expect(fromLeftEdge(at('right', 200, 100))).toBe(false)
+    expect(fromLeftEdge(at('left', 4, 16))).toBe(false)
   })
 })

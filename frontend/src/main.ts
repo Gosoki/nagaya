@@ -40,6 +40,33 @@ const $q = app.config.globalProperties.$q
 const plainDialog = $q.dialog
 $q.dialog = (opts) => plainDialog({ color: 'primary', ...opts })
 
+/**
+ * 提示条压在顶栏正下方，叠起来就把上半屏盖住了：**同一类的新提示顶掉旧的，最多同时两条**。
+ * **带「撤销」的不被同类顶掉**，只受「最多两条」管：连着清空房租和网费，房租那条一没就再也找不回来了。
+ * 绿的（「已记下」这类做成了的）照旧顶：连着记几笔时不摞成一摞，记错的那笔流水里还在、点进去能删。
+ * timeout: 0 的那几条不顶（新室友的初始密码、「有几笔对不上」）—— 那是要人看完自己点掉的
+ */
+const showing: { type?: string; undo: boolean; sticky: boolean; close: () => void }[] = []
+const plainNotify = Notify.create
+const notify: typeof Notify.create = (opts) => {
+  const o = typeof opts === 'string' ? { message: opts } : opts
+  const fading = showing.filter((n) => !n.sticky)
+  for (const old of fading.filter((n, i) => (n.type === o.type && !n.undo) || i < fading.length - 1)) old.close()
+  const me = { type: o.type, undo: Boolean(o.actions?.length) && o.type !== 'positive', sticky: o.timeout === 0, close: () => {} }
+  const close = plainNotify({
+    ...o,
+    onDismiss: () => {
+      showing.splice(showing.indexOf(me), 1)
+      o.onDismiss?.()
+    },
+  })
+  me.close = close
+  showing.push(me)
+  return close
+}
+Notify.create = notify
+$q.notify = notify
+
 app.use(createPinia()).use(i18n).use(router).mount('#app')
 
 installColorScheme()

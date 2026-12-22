@@ -93,11 +93,11 @@ export function setUnauthorizedHandler(fn: () => void) {
 let writing = 0
 export const pendingWrites = (): number => writing
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  if (method === 'GET') return send<T>(method, path, body)
+async function request<T>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
+  if (method === 'GET') return send<T>(method, path, body, GET_TIMEOUT_MS)
   writing += 1
   try {
-    return await send<T>(method, path, body)
+    return await send<T>(method, path, body, timeoutMs)
   } finally {
     writing -= 1
   }
@@ -105,14 +105,15 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 /**
  * 读请求等多久算「连不上」。网络是通的、服务器却够不着时（手机流量下连家里的局域网地址），
- * fetch 要等系统放弃连接才报错，界面一直转圈。**写请求不设**：超时了它可能已经落库，
- * 那时候报「没记上」会让人再记一遍
+ * fetch 要等系统放弃连接才报错，界面一直转圈。**写请求默认不设**：超时了它可能已经落库，
+ * 那时候报「没记上」会让人再记一遍。再交一遍也不会多记的才设：带幂等键的新账（ledger.create）、
+ * 固定费面板上那几个（带 version，或者失败了会重取）
  */
 const GET_TIMEOUT_MS = 10_000
-const readSignal = (): AbortSignal | undefined =>
-  typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(GET_TIMEOUT_MS) : undefined
+const timeoutSignal = (ms: number): AbortSignal | undefined =>
+  typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(ms) : undefined
 
-async function send<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function send<T>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
   const headers: Record<string, string> = {}
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
@@ -127,7 +128,7 @@ async function send<T>(method: string, path: string, body?: unknown): Promise<T>
       method,
       headers,
       body: body === undefined ? undefined : form ? (body as FormData) : JSON.stringify(body),
-      signal: method === 'GET' ? readSignal() : undefined,
+      signal: timeoutMs === undefined ? undefined : timeoutSignal(timeoutMs),
     })
   } catch {
     throw new ApiError('network', 'fetch failed')
@@ -139,7 +140,12 @@ async function send<T>(method: string, path: string, body?: unknown): Promise<T>
     throw new ApiError('unauthorized', 'unauthorized', {}, 401)
   }
   if (res.status === 204) return undefined as T
-  const data = await res.json().catch(() => null)
+  const data = await res.json().catch((e: unknown) => {
+    // 不是 JSON（反代自己的报错页）：当没有内容，按状态码往下走
+    if (e instanceof SyntaxError) return null
+    // 头到了、身子没到（超时、断线）：和连不上一样。原来吞成 null 当成功交出去，调用方拿着空的往下用
+    throw new ApiError('network', 'body read failed')
+  })
   if (!res.ok) {
     // FastAPI 自己的请求校验（422）不走 {code, message, detail} 那套：
     // detail 是一个**数组**，里面每项是 {type, loc, msg, input}。
@@ -165,7 +171,7 @@ async function blob(path: string): Promise<Blob> {
   const token = getToken()
   let res: Response
   try {
-    res = await fetch(path, { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal: readSignal() })
+    res = await fetch(path, { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal: timeoutSignal(GET_TIMEOUT_MS) })
   } catch {
     throw new ApiError('network', 'fetch failed')
   }
@@ -176,10 +182,12 @@ async function blob(path: string): Promise<Blob> {
 export const api = {
   get: <T>(path: string) => request<T>('GET', path),
   blob,
-  post: <T>(path: string, body?: unknown) => request<T>('POST', path, body),
-  patch: <T>(path: string, body?: unknown) => request<T>('PATCH', path, body),
+  post: <T>(path: string, body?: unknown, opts?: { timeoutMs?: number }) =>
+    request<T>('POST', path, body, opts?.timeoutMs),
+  patch: <T>(path: string, body?: unknown, opts?: { timeoutMs?: number }) =>
+    request<T>('PATCH', path, body, opts?.timeoutMs),
   put: <T>(path: string, body?: unknown) => request<T>('PUT', path, body),
-  del: <T>(path: string) => request<T>('DELETE', path),
+  del: <T>(path: string, opts?: { timeoutMs?: number }) => request<T>('DELETE', path, undefined, opts?.timeoutMs),
   upload: <T>(path: string, file: File) => {
     const form = new FormData()
     form.append('file', file)

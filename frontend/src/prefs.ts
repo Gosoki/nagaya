@@ -1,34 +1,56 @@
 /**
- * 个人偏好（深浅色、主题色）**跟着账号走**：换台手机登录，还是自己挑的那一套。
+ * 个人偏好（深浅色、主题色、我记账时默认谁付）**跟着账号走**：换台手机登录，还是自己挑的那一套。
  *
- * 服务器上那份是准的（member_pref 表）。本机 localStorage 那份（src/colorScheme.ts、
- * src/themeColor.ts 各管各的键）只是缓存 —— 首帧要靠它在 JS 起来之前就上色
+ * 服务器上那份是准的（member_pref 表）。本机 localStorage 那份（颜色两项在 src/colorScheme.ts、
+ * src/themeColor.ts，默认付款人在下面）只是缓存 —— 首帧要靠它在 JS 起来之前就上色
  * （index.html 那段小脚本），断网冷启动也靠它。
  *
  * 什么时候对表：
  *   * 登录那一下：整套换成这个人的。服务器上没有的项退回默认 ——
  *     这台设备上现有的可能是上一位留下的；
  *   * 冷启动、切回前台：服务器上有的就用服务器的（别的设备上改过）。
- *     服务器上**还没有**、本机却挑过的，传上去 —— 这两项原来只存在本机，
- *     升级后第一次对表别把人挑好的颜色冲掉。
+ *     颜色两项服务器上**还没有**、本机却挑过的，传上去 —— 它们原来只存在本机，
+ *     升级后第一次对表别把人挑好的颜色冲掉。默认付款人不这么办：它从一开始就在服务器上，
+ *     那边没有就是别的设备清掉了，传上去等于把清掉的又弄回来。
  */
+import { ref } from 'vue'
+
 import { api } from 'src/api/client'
 import { schemePref, type SchemePref } from 'src/colorScheme'
 import { THEME_COLORS, themeColor } from 'src/themeColor'
 
-type Key = 'scheme' | 'theme_color'
+type Key = 'scheme' | 'theme_color' | 'default_payer'
 type Prefs = Partial<Record<Key, string>>
 
-const DEFAULTS: Record<Key, string> = { scheme: 'auto', theme_color: 'indigo' }
+const DEFAULTS: Record<Key, string> = { scheme: 'auto', theme_color: 'indigo', default_payer: '' }
 const KEYS = Object.keys(DEFAULTS) as Key[]
 
+const PAYER_KEY = 'nagaya.defaultPayer'
+function readPayer(): number | null {
+  try {
+    return Number(localStorage.getItem(PAYER_KEY)) || null
+  } catch {
+    return null
+  }
+}
+/** 我记支出时付款人先填谁（成员 id）；null ＝ 没设。人搬走了也照样留着，用的地方自己判在不在籍 */
+export const defaultPayer = ref<number | null>(readPayer())
+
 function current(key: Key): string {
+  if (key === 'default_payer') return defaultPayer.value === null ? '' : String(defaultPayer.value)
   return key === 'scheme' ? schemePref.value : themeColor.value
 }
 
 /** 换上。认不出的值（比如以后删掉了某个颜色）退回默认 */
 function put(key: Key, value: string | undefined) {
-  if (key === 'scheme') {
+  if (key === 'default_payer') {
+    defaultPayer.value = Number(value) || null
+    try {
+      localStorage.setItem(PAYER_KEY, value ?? '')
+    } catch {
+      /* 存不了只是断网冷启动时认不出来 */
+    }
+  } else if (key === 'scheme') {
     schemePref.value = (value === 'light' || value === 'dark' ? value : 'auto') as SchemePref
   } else {
     themeColor.value = THEME_COLORS.some((c) => c.id === value) ? value! : DEFAULTS.theme_color
@@ -41,7 +63,7 @@ function put(key: Key, value: string | undefined) {
  */
 let edits = 0
 /** 服务器最后一次认过的值（对表拿到的、或者 PATCH 成功的）。存不上时退回它 */
-const confirmed: Record<Key, string> = { scheme: current('scheme'), theme_color: current('theme_color') }
+const confirmed = Object.fromEntries(KEYS.map((k) => [k, current(k)])) as Record<Key, string>
 
 /** 和服务器对一次表。`adopt` 见文件头：登录时 false，冷启动/切回前台时 true */
 export async function syncPrefs(adopt: boolean): Promise<void> {
@@ -51,7 +73,7 @@ export async function syncPrefs(adopt: boolean): Promise<void> {
   const up: Prefs = {}
   for (const key of KEYS) {
     if (server[key] !== undefined) put(key, server[key])
-    else if (adopt && current(key) !== DEFAULTS[key]) up[key] = current(key)
+    else if (adopt && key !== 'default_payer' && current(key) !== DEFAULTS[key]) up[key] = current(key)
     else put(key, undefined)
     confirmed[key] = current(key)
   }

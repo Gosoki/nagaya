@@ -1,7 +1,7 @@
 /**
  * meta.load 防重画：「没变就不换数组」要和**屏上那份**比，不和上次拉到的比。
  *
- * 各处保存设置后只就地换了本地数组（SettingsPanel、ProfileCard、MemoPanel……），没动「上次拉到的」。
+ * 各处保存设置后只就地换了本地数组（SettingRows、ProfileCard、MemoPanel……），没动「上次拉到的」。
  * 本机把 simplify_debts 从 true 改成 false，室友又改回 true：再 load 时服务器那份和上次拉到的
  * 一字不差，原来直接 return —— 本机一直显示自己改过的 false，要整页刷新才对。
  */
@@ -35,7 +35,7 @@ beforeEach(() => {
 it('本机改过、别人又改回原值：再 load 回到服务器那份，缓存也跟上', async () => {
   const meta = useMeta()
   await meta.load()
-  // SettingsPanel.save 的写法：存成功后就地换那一行
+  // SettingRows.save 的写法：存成功后就地换那一行
   meta.patch('settings', { ...meta.settings[0]!, value: false })
   server = { simplify: true }   // 室友改回原值
   await meta.load()

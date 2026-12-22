@@ -10,7 +10,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { jstDateOf, todayJst } from '../src/date'
+import { dayLabel, jstDateOf, monthLabel, shortDate, todayJst } from '../src/date'
 
 afterEach(() => vi.useRealTimers())
 
@@ -42,5 +42,27 @@ describe('业务日期按日本时间算', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-31T15:00:00Z')) // JST 2027-01-01 00:00
     expect(todayJst()).toBe('2027-01-01')
+  })
+})
+
+describe('屏幕上的三种日期写法', () => {
+  const today = '2026-12-23'
+  it('今天、昨天念出来，别的带星期', () => {
+    expect(dayLabel('2026-12-23', 'zh', today)).toBe('今天')
+    expect(dayLabel('2026-12-22', 'zh', today)).toBe('昨天')
+    expect(dayLabel('2026-12-20', 'zh', today)).toBe('12月20日 周日')
+    expect(dayLabel('2026-12-23', 'ja', today)).toBe('今日')
+    expect(dayLabel('2026-12-22', 'ja', today)).toBe('昨日')
+    expect(dayLabel('2026-12-20', 'ja', today)).toBe('12月20日(日)')
+  })
+  it('跨年：元旦那天，除夕还是「昨天」；再早的带年份', () => {
+    expect(dayLabel('2026-12-31', 'zh', '2027-01-01')).toBe('昨天')
+    expect(dayLabel('2026-12-30', 'zh', '2027-01-01')).toBe('2026年12月30日 周三')
+    expect(shortDate('2026-12-30', '2027-01-01')).toBe('2026/12/30')
+    expect(shortDate('2026-12-03', today)).toBe('12/03')
+    expect(monthLabel('2026-11')).toBe('2026年11月')
+  })
+  it('日期记到了明天（时钟不准的手机）：照样写日子，不说成今天', () => {
+    expect(dayLabel('2026-12-24', 'zh', today)).toBe('12月24日 周四')
   })
 })

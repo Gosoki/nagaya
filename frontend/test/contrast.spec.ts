@@ -53,6 +53,35 @@ describe('文字对比度', () => {
     )
   })
 
+  it('绿色提示条（type: positive）：白字压得住', () => {
+    expect(ratio(token('pos-fill'), token('on-fill'))).toBeGreaterThanOrEqual(4.5)
+  })
+
+  it('中性提示条（type: info）：白字压得住', () => {
+    const sass = readFileSync(new URL('../src/quasar-variables.sass', import.meta.url), 'utf8')
+    const info = sass.match(/^\$info\s*:\s*(#[0-9a-f]{6})/m)
+    expect(info, 'quasar-variables.sass 里没有 $info —— Quasar 默认的亮青色只有 1.9:1').not.toBeNull()
+    expect(ratio(info![1]!, token('on-fill'))).toBeGreaterThanOrEqual(4.5)
+  })
+
+  it('橙色提示条（type: warning）上的按钮：用 dark，不用 warning 自己（同色压同色）、也不用白', () => {
+    const sass = readFileSync(new URL('../src/quasar-variables.sass', import.meta.url), 'utf8')
+    const warning = sass.match(/^\$warning\s*:\s*(#[0-9a-f]{6})/m)![1]!
+    // Quasar 的 $dark，没改过
+    expect(ratio('#1d1d1d', warning)).toBeGreaterThanOrEqual(4.5)
+    expect(ratio(white, warning)).toBeLessThan(4.5)
+    const seen: string[] = []
+    for (const f of ['components/MonthlyFixed.vue', 'components/settings/MembersCard.vue', 'components/settings/ProfileCard.vue', 'router/index.ts']) {
+      const src = readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8')
+      // 分几行写的那种（带按钮的都是）：从 type 到这条提示收尾
+      for (const m of src.matchAll(/\(\{\n *type: 'warning',[\s\S]*?\n *\}\)/g)) {
+        seen.push(...[...m[0].matchAll(/color: '([\w-]+)'/g)].map((c) => `${f} ${c[1]}`))
+      }
+    }
+    expect(seen.length, '一颗按钮都没找着：正则对不上了').toBeGreaterThanOrEqual(5)
+    expect(seen.filter((c) => !c.endsWith(' dark'))).toEqual([])
+  })
+
   it('占位符那一档可以低，但不许低到看不见（≥ 2:1）', () => {
     expect(ratio(token('ink-4'), white)).toBeGreaterThanOrEqual(2)
   })
@@ -97,6 +126,16 @@ describe('深色模式的文字对比度', () => {
     expect(Math.round(got * 100) / 100, `${name} 只有 ${got.toFixed(2)}:1`).toBeGreaterThanOrEqual(
       min as number,
     )
+  })
+
+  it('分段控件：选中那块比槽亮得出来，字压得住', () => {
+    // 槽是 fill-2（半透明白）叠在顶栏上，先混成实色再比。原来选中块比槽还暗，看着像没选中
+    const alpha = Number(dark('fill-2').match(/([\d.]+)\)$/)![1])
+    const bar = [1, 3, 5].map((i) => parseInt(dark('bar').slice(i, i + 2), 16))
+    const slot = '#' + bar.map((c) => Math.round(c + alpha * (255 - c)).toString(16).padStart(2, '0')).join('')
+    expect(luminance(dark('seg-thumb'))).toBeGreaterThan(luminance(slot))
+    expect(ratio(dark('seg-thumb'), slot)).toBeGreaterThanOrEqual(1.8)
+    expect(ratio(dark('ink'), dark('seg-thumb'))).toBeGreaterThanOrEqual(4.5)
   })
 
   it('占位符那一档可以低，但不许低到看不见（≥ 2:1）', () => {

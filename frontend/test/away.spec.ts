@@ -7,7 +7,7 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
-import { awayDropped, awaySeed, newEntryRule, seedResets } from '../src/core/away'
+import { awaySeed, newEntryRule, seedResets } from '../src/core/away'
 import { seedToRatio } from '../src/core/seed'
 import { split } from '../src/core/split'
 
@@ -74,23 +74,6 @@ it('老数据里的定额规则不动（后端也不动）', () => {
   expect(awaySeed(seed, keys, ['3'])).toBe(seed)
 })
 
-describe('提示里列谁：只列真被剔掉的（awayDropped）', () => {
-  it('没有规则、3 离家 → 3', () => {
-    expect(awayDropped(null, keys, ['3'])).toEqual(['3'])
-  })
-  it('剩下的人权重全 0（没剔人）→ 不提示', () => {
-    expect(awayDropped({ mode: 'ratio', weights: { '1': 1, '2': 1, '3': 0 } }, keys, ['1', '2'])).toEqual([])
-    expect(awayDropped({ mode: 'ratio', weights: { '1': 0, '2': 0, '3': 1 } }, keys, ['3'])).toEqual([])
-  })
-  it('规则里本来就是 0 的人不算「被剔」', () => {
-    expect(awayDropped({ mode: 'ratio', weights: { '1': 2, '2': 1, '3': 0 } }, keys, ['2', '3'])).toEqual(['2'])
-  })
-  it('定额规则、没人离家 → 不提示', () => {
-    expect(awayDropped({ mode: 'exact', exact: { '1': 100, '2': 100, '3': 100 } }, keys, ['3'])).toEqual([])
-    expect(awayDropped(null, keys, [])).toEqual([])
-  })
-})
-
 describe('分摊面板什么时候整体重来（seedResets）', () => {
   const none = 'null'
   const rule = JSON.stringify({ mode: 'ratio', weights: { '1': 1, '2': 1, '3': 2 } })
@@ -116,18 +99,18 @@ describe('分摊面板什么时候整体重来（seedResets）', () => {
 describe('新记一笔发什么规则（newEntryRule，D42 所见即所存）', () => {
   const preview = { mode: 'ratio', weights: { '1': 1, '2': 1, '3': 0 }, adjustments: {}, remainder_to: 'payer' }
   const edited = { mode: 'ratio', weights: { '1': 2, '2': 1, '3': 1 } }
-  it('离家那一类、Zen 离家、没碰分摊：冻结屏幕上的预览（Zen 0）', () => {
-    expect(newEntryRule('expense', true, null, null, preview)).toBe(preview)
+  it('要冻结的（离家规则管着、兜底分类自己有分法）、没碰分摊：发屏幕上的预览', () => {
+    expect(newEntryRule('expense', true, null, preview)).toBe(preview)
   })
-  it('不是离家那一类、没碰分摊：照旧发 null，交给后端按分类继承', () => {
-    expect(newEntryRule('expense', false, null, null, preview)).toBeNull()
-    expect(newEntryRule('income', false, null, null, preview)).toBeNull()
+  it('没碰分摊、不用冻结：发 null，交给后端按分类继承', () => {
+    expect(newEntryRule('expense', false, null, preview)).toBeNull()
+    expect(newEntryRule('income', false, null, preview)).toBeNull()
   })
-  it('人改过分摊：发改过的那份，补兜底分类之后分摊面板重来了也一样', () => {
-    expect(newEntryRule('expense', true, edited, null, preview)).toBe(edited)
-    expect(newEntryRule('expense', false, edited, null, preview)).toBe(edited)
+  it('人改过分摊：发改过的那份，要不要冻结都一样', () => {
+    expect(newEntryRule('expense', true, edited, preview)).toBe(edited)
+    expect(newEntryRule('expense', false, edited, preview)).toBe(edited)
   })
   it('转账：null', () => {
-    expect(newEntryRule('settlement', false, edited, edited, preview)).toBeNull()
+    expect(newEntryRule('settlement', false, edited, preview)).toBeNull()
   })
 })

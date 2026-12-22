@@ -59,7 +59,7 @@ onBeforeUnmount(() => clearInterval(timer))
   pointer-events: none;
   white-space: pre;
   font: 11px/1.35 ui-monospace, Menlo, monospace;
-  color: #fff;
+  color: var(--nagaya-on-fill);
   background: rgba(0, 0, 0, 0.75);
   padding: 6px 8px;
   border-radius: 6px;

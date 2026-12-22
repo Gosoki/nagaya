@@ -14,6 +14,8 @@
  *      不额外丢东西。重载前等还在路上的写请求落地（固定费离开这一屏时会补存）。
  */
 import { pendingWrites } from 'src/api/client'
+import { hasForm } from 'src/core/keptForm'
+import { pendingUi } from 'src/unsaved'
 
 let ready = false
 
@@ -89,7 +91,9 @@ export function applyUpdateIfReady(path: string): void {
   // 还有写请求在路上就留到下一次切页 —— 不轮询等它：等上几秒再重载，
   // 人已经在新页面上开始操作了，那一下会把他正在做的打断
   setTimeout(() => {
-    if (pendingWrites() > 0) ready = true
+    // 记一笔填到一半切走的那笔只在内存里（core/keptForm），重载就没了：同样留到下一次。
+    // 正在取余额核对、正开着「核对一下」的那笔（unsaved）还没成写请求，也算
+    if (pendingWrites() > 0 || pendingUi() > 0 || hasForm()) ready = true
     else location.replace(path)
   }, 50)
 }

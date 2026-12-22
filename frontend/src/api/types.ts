@@ -66,6 +66,8 @@ export interface Entry {
   version: number
   /** 分摊快照 {member_id: 日元}。这才是钱的真相 */
   shares: Record<string, number>
+  /** 「逐笔轮转」时这一笔的轮转种子，预览照它算（后端 core/rotate） */
+  rotate_seed: number
 }
 
 /** 一张出过的账单。线是点「出账单」那一刻划的，不是日历划的 */
@@ -82,14 +84,30 @@ export interface Statement {
 }
 
 /** 账单上的一行人。钱是全局累计的，这里拆成「期初 + 本期 + 已收付」 */
-interface BillRow {
+export interface BillRow {
   member_id: number
   opening: number
   owed: number
+  /** 本期他垫的支出。代收的收入单列在 collected，别再混成「已垫付 -¥16,891」 */
   paid: number
+  /** 本期由他收着的收入（≥0）。closing = opening + paid - collected - owed + 转出 - 转入 */
+  collected: number
   transferred_out: number
   transferred_in: number
   closing: number
+}
+
+/**
+ * 「其他开销」按分类的一行：不含固定费和转账。帮买、收入各自单独成类。
+ * key：`c<分类id>` / `none`（没分类）/ `help`（帮买）/ `income`（收入，total 是正数）
+ */
+export interface SpendingRow {
+  key: string
+  category_id: number | null
+  total: number
+  count: number
+  /** 上一张出过的账单里同一类的合计。没有上一张是 null，上一张没有这一类是 0 */
+  prev_total: number | null
 }
 
 export interface BillTransfer { from_id: number; to_id: number; amount: number }
@@ -140,6 +158,8 @@ export interface Bill {
   live_transfers: BillTransfer[]
   /** 「此刻」每个人的净额。键是 member_id */
   live_closing: Record<string, number>
+  /** 其他开销按分类的小计。老缓存里没有 */
+  spending?: SpendingRow[]
   /** 帮买那几笔（付款人不担、全算一个别人的支出）。合计里照算，账单上注一句「含帮买」；老缓存里没有 */
   help_total?: number
   help_items?: { entry_id: number; payer_id: number; for_id: number; amount: number; title: string }[]
@@ -168,24 +188,53 @@ export interface EditedEntry {
   by: number[]
 }
 
-/** 草稿账单上的疑点。每一类都是弱证据 —— 只亮出来请人看，不拦、不改 */
+/**
+ * 草稿账单上的疑点。每一类都是弱证据 —— 只亮出来请人看，不拦、不改。
+ * 每条都带 key（里面有账目的 version）：点「没问题」就 POST /api/review/ack {key}，
+ * 全屋都不再列；那笔账一改，key 变了，又会重新出现。
+ */
 export interface BillReview {
   /** 搬走之后还在分摊里（left_but_charged），或入住之后没算进去（joined_not_charged） */
   membership_gaps: {
+    key: string
     entry_id: number
     member_id: number
     type: 'left_but_charged' | 'joined_not_charged'
     share: number
   }[]
   /** 同类、同金额、日期挨着的两笔（两台手机各记了同一张小票） */
-  possible_duplicates: { a: number; b: number }[]
+  possible_duplicates: { key: string; a: number; b: number }[]
   /** 比同分类近期中位数大出好几倍的那笔（多打一个 0、把房租记进「其他」）。只判偏大那一侧 */
-  outliers: { entry_id: number; median: number; ratio: number }[]
+  outliers: { key: string; entry_id: number; median: number; ratio: number }[]
+  /** 别人改了分法、把**你**的份额改高了（只返给当事人）。before/after 是你那一份的円 */
+  share_edits?: { key: string; entry_id: number; by: number; at: string; before: number; after: number }[]
+}
+
+/** GET /api/entries/{id}/history 的一条。时间正序；create 的 changes 是空的 */
+export interface EntryHistoryItem {
+  at: string
+  member_id: number | null
+  action: 'create' | 'update' | 'delete' | 'restore'
+  changes: EntryChange[]
+}
+export interface EntryChange {
+  field:
+    | 'amount_jpy' | 'payer_id' | 'to_member_id' | 'category_id'
+    | 'date' | 'title' | 'note' | 'kind' | 'shares' | 'deleted'
+  /** shares 是 {member_id: 円}，只含变了的人；其余是那个字段原来的值 */
+  before: unknown
+  after: unknown
+}
+
+/** 照上期会抄到的分法。和再上一期不一样时才给 —— 上期那次一次性的改动会被一起抄进来 */
+export interface CarryRuleChanged {
+  weights?: Record<string, number>
+  adjustments?: Record<string, number>
 }
 
 /** POST /api/monthly/carry 的回应：记了哪几笔（垫付人一起说出来）、哪几项没敢记 */
 export interface CarryResult {
-  created: { category_id: number; name: string; amount: number; payer_id?: number | null }[]
+  created: { category_id: number; name: string; amount: number; payer_id?: number | null; carry_rule_changed?: CarryRuleChanged | null; last_two_differ?: boolean }[]
   failed: { category_id: number; name: string; reason: string; detail?: Record<string, unknown> }[]
 }
 
@@ -205,6 +254,8 @@ export interface MonthlyRow {
   /** 这一项已经删掉（归档）了，只是本期还挂着钱，所以那一行还留着 */
   archived: boolean
   entry_id: number | null
+  /** 已录那一笔的轮转种子（同 Entry.rotate_seed） */
+  rotate_seed?: number | null
   amount: number | null
   version: number | null
   rule: Record<string, unknown> | null
@@ -223,6 +274,12 @@ export interface MonthlyRow {
   carry_blocked_detail?: { count: number; total: number } | null
   /** 点「照上期」会记成谁垫的 —— 后端照着它记，界面别自己推算 */
   carry_payer_id?: number | null
+  /** 上期的分法和再上一期不一样：照上期会把那次改动也抄进来。只提示 */
+  carry_rule_changed?: CarryRuleChanged | null
+  /** 最近两张含这一项的账单金额不一样：照上期记完记得对一下。只提示 */
+  last_two_differ?: boolean
+  /** 本期已录那一笔的备注（日期区间、度数）。空、或者就是分类名 ＝ 没写 */
+  title?: string | null
   /** 上期这一项多少钱。只有开了「和上期一样」的才给，本期填没填都给（展开区那颗按钮一直在） */
   last_amount?: number | null
   /** 本期已录那一笔是谁垫的（没录是 null）。和 entry_id 同一次查出来，不再去流水里借 */
@@ -232,7 +289,7 @@ export interface MonthlyRow {
   /** 最近几期金额都一样、却没开「和上期一样」：提示一下（不带金额，D21）。只有草稿有 */
   suggest_same_as_last?: boolean
   /** 草稿里记在日常分类、备注带着这一项名字的账 —— 可能就是它，别再填一遍。只有草稿有 */
-  maybe_elsewhere?: { entry_id: number; amount: number; category_name: string | null; title: string }[]
+  maybe_elsewhere?: { entry_id: number; amount: number; category_name: string | null; title: string; version?: number; rule?: Record<string, unknown> | null }[]
   /** 上次记这一项之后出过几次账 / 这一项平常隔几次出账才有一笔（出账时区分「忘了」和「这期本来没有」） */
   cuts_since_last?: number | null
   typical_gap?: number | null
@@ -251,8 +308,13 @@ export interface Setting {
   type: string
   /** 通用面板里不渲染它 —— 有专门的卡片管（App 名字和图标） */
   hidden?: boolean
+  /** 设置页放哪一组。老缓存里没有 */
+  group?: 'entry' | 'split' | 'check' | 'backup'
   note_zh: string
   note_ja: string
+  /** 一句话讲不完的，点「更多」才展开 */
+  help_zh?: string | null
+  help_ja?: string | null
   options: unknown[] | null
   min: number | null
   max: number | null
@@ -310,4 +372,6 @@ export interface BackupMade {
   at: string
   rows: number
   pruned: string[]
+  /** 轮转时特意留下的旧备份：里面有现在账本里没有的账（库多半被换回了旧的） */
+  kept_lost?: string | null
 }

@@ -68,10 +68,11 @@ describe('i18n 词条完整性', () => {
     //
     // 这三个前缀是**按 code 现查**的，静态扫不到，不能算死：
     //   errors.*          client.ts 用 t(`errors.${code}`)
-    //   settings.label.*  SettingsPanel 用 t(`settings.label.${key}`)
-    //   settings.option.* 同上
+    //   settings.label.*  SettingRows 用 t(`settings.label.${key}`)
+    //   settings.option.*、settings.unit.* 同上
+    // history.field.* 按改动的字段名拼出来（EntryHistory）
     // profile.themeColors.* 按色板的 id 拼出来；每一档都有名字由 theme-colors.spec.ts 钉着
-    const DYNAMIC = ['errors.', 'settings.label.', 'settings.option.', 'profile.themeColors.', 'install.']
+    const DYNAMIC = ['errors.', 'settings.label.', 'settings.option.', 'settings.unit.', 'profile.themeColors.', 'install.', 'history.field.']
     const used = new Set(usedKeys().map((u) => u.key))
     const dead = [...zhKeys].filter(
       (k) => !used.has(k) && !DYNAMIC.some((p) => k.startsWith(p)),

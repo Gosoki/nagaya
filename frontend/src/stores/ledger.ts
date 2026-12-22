@@ -1,9 +1,12 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 
-import { api } from 'src/api/client'
+import { api, errorText } from 'src/api/client'
 import type { Entry, EntryPayload } from 'src/api/types'
-import { useBills } from 'src/stores/bills'
+import { BILL_ENTRY_LIMIT, useBills } from 'src/stores/bills'
+
+/** 记一笔最多等多久（见 create） */
+export const CREATE_TIMEOUT_MS = 15_000
 
 /**
  * 账目列表。
@@ -25,6 +28,12 @@ export const useLedger = defineStore('ledger', () => {
    */
   const LIMIT = 500
   const truncated = ref(false)
+  /** 在飞的取数。为 0 且没报错，才敢说「还没有账目」 */
+  const pending = ref(0)
+  /** 最近一次取数为什么失败。「取不到」和「没有」是两件事（和 bills store 同一个道理） */
+  const lastError = ref<string | null>(null)
+  /** 流水搜索框里的字。只在内存里：框在顶栏、列表在页面，两边看同一份 */
+  const search = ref('')
   /**
    * 防旧响应。开 App 时发出去的那次刷新还在路上，这边已经记了一笔（本地列表
    * 里插进去了）—— 那次刷新回来的是记账之前的列表，照写的话刚记的那笔就被抹掉。
@@ -36,8 +45,21 @@ export const useLedger = defineStore('ledger', () => {
   let lastSig = ''
   const signature = (list: Entry[]) => list.map((x) => `${x.id}.${x.version}.${x.statement_id ?? ''}`).join()
 
-  async function refresh() {
+  async function refresh(): Promise<void> {
     const my = ++seq
+    pending.value += 1
+    try {
+      await pull(my)
+      if (my === seq) lastError.value = null
+    } catch (e) {
+      if (my === seq) lastError.value = errorText(e)
+      throw e
+    } finally {
+      pending.value -= 1
+    }
+  }
+
+  async function pull(my: number): Promise<void> {
     const w = writes
     // 不拉 /api/balances：它存下来之后没有任何组件读过（余额页早就并进账单页了），
     // 每次开 App、每记一笔都白跑一个来回
@@ -64,9 +86,23 @@ export const useLedger = defineStore('ledger', () => {
     prevCutAt.value = sts[0]?.cut_at ?? null
   }
 
+  /**
+   * 单独取某一张账单上的账：只看那一张、而它又排在最近 500 笔之外时用。
+   * 留着上一次取到的，点进一笔再返回时列表当场就在，滚动位置才对得上
+   */
+  const ofStatement = ref<{ id: number; entries: Entry[] } | null>(null)
+  let statementSeq = 0
+  async function loadStatement(id: number): Promise<void> {
+    const my = ++statementSeq
+    const got = await api.get<Entry[]>(`/api/entries?statement_id=${id}&limit=${BILL_ENTRY_LIMIT}`)
+    if (my === statementSeq) ofStatement.value = { id, entries: got }
+  }
+
   /** 存完用**后端返回的 shares 覆盖本地预览值** —— 以后端为准（SPEC §7.3）。 */
   async function create(payload: EntryPayload): Promise<Entry> {
-    const saved = await api.post<Entry>('/api/entries', payload)
+    // 网半通不通时别让人对着转圈的按钮干等。带着幂等键才敢掐：其实记上了的话，
+    // 转成草稿再补交，后端认得出是同一笔
+    const saved = await api.post<Entry>('/api/entries', payload, payload.client_key ? { timeoutMs: CREATE_TIMEOUT_MS } : {})
     writes += 1
     lastSig = ''                 // 本地这份已经和上次拉的不一样了，下次刷新照写
     // 按 id 去重：补交离线草稿时，后端认出幂等键会把**已经在列表里的那一笔**还回来
@@ -127,7 +163,7 @@ export const useLedger = defineStore('ledger', () => {
   }
 
   return {
-    entries, truncated, prevCutAt,
-    refresh, create, update, remove, restore, confirmTransfer,
+    entries, truncated, prevCutAt, pending, lastError, search, ofStatement,
+    refresh, loadStatement, create, update, remove, restore, confirmTransfer,
   }
 })

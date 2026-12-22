@@ -37,3 +37,17 @@ export function seedToRatio(seed: Record<string, unknown> | null | undefined, ke
     ),
   }
 }
+
+/** 两条规则在分摊面板上是不是同一个样子（比例、调整额、余数归谁都一样）。写法不同不算不同 */
+export function sameSplit(
+  a: Record<string, unknown> | null | undefined,
+  b: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!a || !b) return false
+  const keys = [...new Set([a, b].flatMap((r) => Object.keys({ ...(r.weights ?? r.exact ?? {}), ...(r.adjustments ?? {}) })))].sort()
+  const look = (r: Record<string, unknown>) => {
+    const { weights, adjustments } = seedToRatio(r, keys)
+    return JSON.stringify([keys.map((k) => [weights[k], adjustments[k] ?? 0]), r.remainder_to ?? null])
+  }
+  return look(a) === look(b)
+}

@@ -1,56 +1,49 @@
 <!--
-  添加到主屏幕 —— 设置页最底下那一块。点开就是这台手机、这个浏览器该怎么点。
+  添加到主屏幕：这台手机、这个浏览器该怎么点。
 
   从主屏打开的那份 app 里也照样列着：标「已添加」，内容换成「给别的手机加」——
   拿着自己的手机教室友是最常见的用法。
 -->
 <template>
-  <div class="bill-section">
-    <q-item clickable dense class="section-head" @click="open = !open">
-      <q-item-section>{{ t('install.title') }}</q-item-section>
-      <q-item-section v-if="standalone" side class="text-caption text-grey-6">{{ t('install.done') }}</q-item-section>
-      <q-item-section side>
-        <q-icon :name="open ? 'expand_less' : 'expand_more'" color="grey-5" size="20px" />
-      </q-item-section>
-    </q-item>
+  <div class="guide">
+    <div class="row items-center no-wrap">
+      <div class="col set-label">{{ t('install.title') }}</div>
+      <div v-if="standalone" class="set-note">{{ t('install.done') }}</div>
+    </div>
+    <div class="set-note q-mb-sm">{{ standalone ? t('install.already') : t('install.why') }}</div>
 
-    <div v-if="open" class="guide q-px-md q-pb-md">
-      <div class="text-caption text-grey-7 q-mb-sm">{{ standalone ? t('install.already') : t('install.why') }}</div>
+    <div v-for="g in groups" :key="g.key" class="group">
+      <div v-if="groups.length > 1" class="group-title">{{ t(`install.${g.key}`) }}</div>
+      <ol class="steps">
+        <li v-for="(s, i) in g.steps" :key="s" class="row no-wrap">
+          <span class="num">{{ i + 1 }}</span>
+          <span class="col">{{ t(`install.${s}`) }}</span>
+        </li>
+      </ol>
+    </div>
 
-      <div v-for="g in groups" :key="g.key" class="group">
-        <div v-if="groups.length > 1" class="group-title">{{ t(`install.${g.key}`) }}</div>
-        <ol class="steps">
-          <li v-for="(s, i) in g.steps" :key="s" class="row no-wrap">
-            <span class="num">{{ i + 1 }}</span>
-            <span class="col">{{ t(`install.${s}`) }}</span>
-          </li>
-        </ol>
-      </div>
+    <!-- 地址：在电脑上看到这一屏、或者要念给室友听的时候用。长按就能复制 -->
+    <div v-if="standalone || platform === 'other'" class="address row items-center no-wrap">
+      <span class="text-grey-7 q-mr-sm">{{ t('install.address') }}</span>
+      <span v-if="loopback" class="col">{{ t('install.addressLocal', { port: port || '80' }) }}</span>
+      <span v-else class="col url">{{ origin }}</span>
+    </div>
 
-      <!-- 地址：在电脑上看到这一屏、或者要念给室友听的时候用。长按就能复制 -->
-      <div v-if="standalone || platform === 'other'" class="address row items-center no-wrap">
-        <span class="text-grey-7 q-mr-sm">{{ t('install.address') }}</span>
-        <span v-if="loopback" class="col">{{ t('install.addressLocal', { port: port || '80' }) }}</span>
-        <span v-else class="col url">{{ origin }}</span>
-      </div>
-
-      <div class="notes text-caption text-grey-7">
-        <div v-if="showLoginNote">{{ t('install.noteLogin') }}</div>
-        <div>{{ t('install.noteName') }}</div>
-      </div>
+    <div class="set-note notes">
+      <div v-if="showLoginNote">{{ t('install.noteLogin') }}</div>
+      <div>{{ t('install.noteName') }}</div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { installPlatform, isLoopback, isStandalone } from 'src/installGuide'
 
 const { t } = useI18n()
 
-const open = ref(false)
 const standalone = isStandalone()
 const platform = installPlatform(navigator.userAgent, navigator.maxTouchPoints)
 const origin = window.location.origin
@@ -88,6 +81,7 @@ const showLoginNote = computed(
 </script>
 
 <style scoped>
+.guide { padding: 14px 16px 16px; }
 .group + .group { margin-top: 12px; }
 .group-title { font-weight: 600; margin-bottom: 6px; }
 .steps { list-style: none; margin: 0; padding: 0; }
@@ -113,6 +107,6 @@ const showLoginNote = computed(
   font-size: var(--nagaya-fs-label);
 }
 .url { user-select: all; -webkit-user-select: all; word-break: break-all; }
-.notes { margin-top: 12px; line-height: 1.5; }
+.notes { margin-top: 12px; }
 .notes > div + div { margin-top: 4px; }
 </style>

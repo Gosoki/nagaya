@@ -4,7 +4,7 @@
  * 出账是不可逆的那一步，确认框是最后一道人工核对：空着的、能照上期替人记的、
  * 本期记了不止一笔的，都得在这儿说出来。纯函数、不碰 i18n（test/cut-hints.spec.ts）。
  */
-import type { MonthlyRow } from 'src/api/types'
+import type { CarryRuleChanged, MonthlyRow } from 'src/api/types'
 
 type Row = Pick<
   MonthlyRow,
@@ -59,6 +59,20 @@ export function shouldStopAfterCarry<R extends { category_id: number }>(
   const failedIds = new Set(failed.map((x) => x.category_id))
   const skipped = asked.filter((r) => !made.has(r.category_id) && !failedIds.has(r.category_id))
   return { stop: failed.length > 0 || asked.some((r) => !made.has(r.category_id)), skipped }
+}
+
+/**
+ * 照上期会抄进来的那份分法，说成「甘 +40,000」/「甘 2 : 単 1」。
+ * 比例都一样时不念比例；连调整额也没有就是均分，给空串，由调用方说「均分」
+ */
+export function carriedRuleText(rule: CarryRuleChanged, nameOf: (id: number) => string): string {
+  const adjusted = Object.entries(rule.adjustments ?? {}).filter(([, v]) => v !== 0)
+  const weights = Object.entries(rule.weights ?? {})
+  const even = new Set(weights.map(([, w]) => w)).size <= 1
+  return [
+    ...(even ? [] : [weights.map(([id, w]) => `${nameOf(Number(id))} ${w}`).join(' : ')]),
+    ...adjusted.map(([id, v]) => `${nameOf(Number(id))} ${v > 0 ? '+' : '-'}${Math.abs(v).toLocaleString('en-US')}`),
+  ].join('、')
 }
 
 /**

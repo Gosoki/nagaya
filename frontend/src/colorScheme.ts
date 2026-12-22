@@ -1,5 +1,5 @@
 /**
- * 深浅色。默认跟系统走，每个人可以在「设置 → 个人」里钉成浅色或深色。
+ * 深浅色。默认跟系统走，每个人可以在「设置 → 我」里钉成浅色或深色。
  *
  * **跟着账号走**（存在服务器的 member_pref 表里，和服务器对表见 src/prefs.ts）。
  * 这里的 localStorage 只是本机缓存：首帧的深浅在 index.html 里那段小脚本定
@@ -51,7 +51,7 @@ export function installColorScheme() {
     (on) => {
       document.documentElement.classList.toggle('dark', on)
       const bar = getComputedStyle(document.documentElement)
-        .getPropertyValue('--nagaya-bar-solid')
+        .getPropertyValue('--nagaya-bar')
         .trim()
       document.querySelector('meta[name="theme-color"]')?.setAttribute('content', bar || (on ? '#18191c' : '#f9f9fb'))
     },

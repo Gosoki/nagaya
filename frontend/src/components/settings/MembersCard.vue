@@ -5,161 +5,153 @@
   **谁都能改别人的这两项**：这是家务动作不是自助动作 —— 人搬走之后多半不会再打开
   这个 app，只许本人改的话谁也标不掉他，之后每笔账都照样算他一份
   （后端 members.update_member 有同一段话）。
-  登录名和密码只能本人改，这里不给入口；登录名也不列出来（个人设置里写着「只有自己看得到」）。
+  登录名和密码只能本人改，这里不给入口；登录名也不列出来（后端只发给本人）。
 -->
 <template>
-  <div class="bill-section">
-    <q-item clickable dense class="section-head" @click="open = !open">
-      <q-item-section>{{ t('members.title') }}</q-item-section>
-      <q-item-section side class="text-caption text-grey-6">
-        {{ t('members.count', { n: meta.activeMembers.length }) }}
+  <q-list separator>
+    <q-item v-for="m in meta.members" :key="m.id" class="member-row" :data-name="m.display_name">
+      <q-item-section avatar>
+        <MemberAvatar :member-id="m.id" size="36px" :class="{ gone: !m.is_active }" />
       </q-item-section>
-      <q-item-section side>
-        <q-icon :name="open ? 'expand_less' : 'expand_more'" color="grey-5" size="20px" />
-      </q-item-section>
-    </q-item>
-
-    <template v-if="open">
-      <q-list separator>
-        <q-item v-for="m in meta.members" :key="m.id" class="member-row" :data-name="m.display_name">
-          <q-item-section avatar>
-            <MemberAvatar :member-id="m.id" size="36px" :class="{ gone: !m.is_active }" />
-          </q-item-section>
-          <q-item-section>
-            <q-item-label class="row items-center no-wrap">
-              <div class="col ellipsis">{{ m.display_name }}</div>
-              <span v-if="statusOf(m)" class="tag">{{ statusOf(m) }}</span>
-            </q-item-label>
-            <div class="row items-center no-wrap q-mt-xs dates">
-              <!-- 入住日 -->
-              <q-btn dense flat no-caps size="sm" color="grey-7" class="date-btn" :label="t('members.joined', { date: ymd(m.joined_on) })">
-                <q-popup-proxy
-                  cover transition-show="scale"
-                  :model-value="pop === `j${m.id}`"
-                  @update:model-value="(v: boolean) => (pop = v ? `j${m.id}` : null)"
-                >
-                  <q-date
-                    :model-value="m.joined_on"
-                    mask="YYYY-MM-DD" minimal today-btn no-unset
-                    :options="(d: string) => !m.left_on || d <= slash(m.left_on)"
-                    @update:model-value="(d: string | null) => d && pickJoined(m, d)"
-                  />
-                </q-popup-proxy>
-              </q-btn>
-              <!-- 搬走日：没填＝还住着，按钮是「标记搬走」；填了就显示日期，点开能改、能撤 -->
-              <q-btn
-                dense flat no-caps size="sm" class="date-btn"
-                :color="m.left_on ? 'warning' : 'grey-6'"
-                :icon="m.left_on ? undefined : 'logout'"
-                :label="m.left_on ? t('members.left', { date: ymd(m.left_on) }) : t('members.markLeft')"
-              >
-                <q-popup-proxy
-                  cover transition-show="scale"
-                  :model-value="pop === `l${m.id}`"
-                  @update:model-value="(v: boolean) => (pop = v ? `l${m.id}` : null)"
-                >
-                  <div class="date-pop">
-                    <!-- 还没填搬走日时**什么都不预选**：预选今天的话，点今天是「取消选择」，
-                         「今天搬走」这个最常见的情况反而标不上 -->
-                    <q-date
-                      :model-value="m.left_on"
-                      mask="YYYY-MM-DD" minimal today-btn no-unset
-                      :options="(d: string) => d >= slash(m.joined_on)"
-                      @update:model-value="(d: string | null) => d && pickLeft(m, d)"
-                    />
-                    <div v-if="m.left_on" class="q-pa-sm pop-foot">
-                      <q-btn dense flat no-caps color="primary" :label="t('members.stillHere')" @click="undoLeft(m)" />
-                    </div>
-                  </div>
-                </q-popup-proxy>
-              </q-btn>
-              <!-- 离家模式：回老家、出差这几天，新记的伙食（设置里那一类）默认不算他。
-                   和入住 / 搬走日一样谁都能切 —— 人在老家多半不会自己打开 app 去开。
-                   不改任何已经记下的账，所以不用确认。
-                   已搬走的人只在还开着离家时显示，用来关掉残留（搬走不自动清离家） -->
-              <q-btn
-                v-if="m.is_active || m.away"
-                dense flat no-caps size="sm" class="date-btn away-btn"
-                icon="luggage"
-                :color="m.away ? 'warning' : 'grey-6'"
-                :aria-pressed="m.away"
-                :label="m.away ? t('members.away') : t('members.markAway')"
-                @click="save(m, { away: !m.away })"
-              />
-            </div>
-          </q-item-section>
-        </q-item>
-      </q-list>
-      <div class="text-caption text-grey-6 q-px-md q-py-sm hint">
-        {{ t('members.hint') }}
-        <br />
-        {{ awayCategory ? t('members.awayHint', { category: awayCategory }) : t('members.awayNoCategory') }}
-      </div>
-
-      <!-- 加一个人。初始密码明文显示：加的人要把它念给新室友听 -->
-      <button v-if="!adding" class="add-row row items-center no-wrap" @click="startAdd">
-        <q-icon name="person_add" size="18px" class="q-mr-sm" />
-        {{ t('members.add') }}
-      </button>
-      <div v-else class="add-form q-px-md q-py-sm">
-        <label class="form-row row items-center no-wrap">
-          <span class="col">{{ t('members.displayName') }}</span>
-          <input v-model="form.display_name" class="field" type="text" maxlength="20" />
-        </label>
-        <label class="form-row row items-center no-wrap">
-          <span class="col">{{ t('members.loginName') }}</span>
-          <input v-model="form.name" class="field" type="text" maxlength="20" autocapitalize="off" autocomplete="off" />
-        </label>
-        <label class="form-row row items-center no-wrap">
-          <span class="col">{{ t('members.password') }}</span>
-          <input v-model="form.password" class="field" type="text" autocapitalize="off" autocomplete="off" />
-        </label>
-        <div class="form-row row items-center no-wrap">
-          <span class="col">{{ t('members.joinedOn') }}</span>
-          <q-btn dense flat no-caps color="primary" icon="event" :label="ymd(form.joined_on)">
+      <q-item-section>
+        <q-item-label class="row items-center no-wrap">
+          <div class="col ellipsis">{{ m.display_name }}</div>
+          <span v-if="statusOf(m)" class="tag">{{ statusOf(m) }}</span>
+        </q-item-label>
+        <div class="row items-center no-wrap q-mt-xs dates">
+          <!-- 入住日 -->
+          <q-btn dense flat no-caps size="sm" color="grey-7" class="date-btn" :label="t('members.joined', { date: shortDate(m.joined_on) })">
             <q-popup-proxy
               cover transition-show="scale"
-              :model-value="pop === 'new'"
-              @update:model-value="(v: boolean) => (pop = v ? 'new' : null)"
+              :model-value="pop === `j${m.id}`"
+              @update:model-value="(v: boolean) => (pop = v ? `j${m.id}` : null)"
             >
               <q-date
-                :model-value="form.joined_on"
+                :model-value="m.joined_on"
                 mask="YYYY-MM-DD" minimal today-btn no-unset
-                @update:model-value="(d: string | null) => { if (d) form.joined_on = d; pop = null }"
+                :options="(d: string) => !m.left_on || d <= slash(m.left_on)"
+                @update:model-value="(d: string | null) => d && pickJoined(m, d)"
               />
             </q-popup-proxy>
           </q-btn>
-        </div>
-        <div class="row justify-end q-gutter-sm q-mt-xs">
-          <q-btn dense flat no-caps color="grey-7" :label="t('common.cancel')" @click="adding = false" />
+          <!-- 搬走日：没填＝还住着，按钮是「标记搬走」；填了就显示日期，点开能改、能撤 -->
           <q-btn
-            dense unelevated no-caps color="primary"
-            :disable="!canCreate"
-            :loading="busy"
-            :label="t('members.create')"
-            @click="create"
+            dense flat no-caps size="sm" class="date-btn"
+            :color="m.left_on ? 'warning' : 'grey-6'"
+            :icon="m.left_on ? undefined : 'logout'"
+            :label="m.left_on ? t('members.left', { date: shortDate(m.left_on) }) : t('members.markLeft')"
+          >
+            <q-popup-proxy
+              cover transition-show="scale"
+              :model-value="pop === `l${m.id}`"
+              @update:model-value="(v: boolean) => (pop = v ? `l${m.id}` : null)"
+            >
+              <div class="date-pop">
+                <!-- 还没填搬走日时**什么都不预选**：预选今天的话，点今天是「取消选择」，
+                     「今天搬走」这个最常见的情况反而标不上 -->
+                <q-date
+                  :model-value="m.left_on"
+                  mask="YYYY-MM-DD" minimal today-btn no-unset
+                  :options="(d: string) => d >= slash(m.joined_on)"
+                  @update:model-value="(d: string | null) => d && pickLeft(m, d)"
+                />
+                <div v-if="m.left_on" class="q-pa-sm pop-foot">
+                  <q-btn dense flat no-caps color="primary" :label="t('members.stillHere')" @click="undoLeft(m)" />
+                </div>
+              </div>
+            </q-popup-proxy>
+          </q-btn>
+          <!-- 离家模式：回老家、出差这几天，新记的伙食（设置里那一类）默认不算他。
+               和入住 / 搬走日一样谁都能切 —— 人在老家多半不会自己打开 app 去开。
+               不改任何已经记下的账，所以不用确认。
+               已搬走的人只在还开着离家时显示，用来关掉残留（搬走不自动清离家） -->
+          <q-btn
+            v-if="m.is_active || m.away"
+            dense flat no-caps size="sm" class="date-btn away-btn"
+            icon="luggage"
+            :color="m.away ? 'warning' : 'grey-6'"
+            :aria-pressed="m.away"
+            :label="m.away ? t('members.away') : t('members.markAway')"
+            @click="save(m, { away: !m.away })"
           />
         </div>
-      </div>
-    </template>
+      </q-item-section>
+    </q-item>
+  </q-list>
+  <div class="set-note hint">
+    {{ t('members.hint') }}
+    <br />
+    {{ awayCategory ? t('members.awayHint', { category: awayCategory }) : t('members.awayNoCategory') }}
+  </div>
+
+  <!-- 加一个人。初始密码明文显示：加的人要把它念给新室友听 -->
+  <button v-if="!adding" class="add-row row items-center no-wrap" @click="startAdd">
+    <q-icon name="person_add" size="18px" class="q-mr-sm" />
+    {{ t('members.add') }}
+  </button>
+  <div v-else class="add-form">
+    <label class="form-row row items-center no-wrap">
+      <span class="col">{{ t('members.displayName') }}</span>
+      <input v-model="form.display_name" class="set-input" type="text" maxlength="20" />
+    </label>
+    <label class="form-row row items-center no-wrap">
+      <span class="col">{{ t('members.loginName') }}</span>
+      <input v-model="form.name" class="set-input" type="text" maxlength="20" autocapitalize="off" autocomplete="off" />
+    </label>
+    <label class="form-row row items-center no-wrap">
+      <span class="col">{{ t('members.password') }}</span>
+      <input v-model="form.password" class="set-input" type="text" autocapitalize="off" autocomplete="off" />
+    </label>
+    <div class="form-row row items-center no-wrap">
+      <span class="col">{{ t('members.joinedOn') }}</span>
+      <q-btn dense flat no-caps color="primary" icon="event" :label="shortDate(form.joined_on)">
+        <q-popup-proxy
+          cover transition-show="scale"
+          :model-value="pop === 'new'"
+          @update:model-value="(v: boolean) => (pop = v ? 'new' : null)"
+        >
+          <q-date
+            :model-value="form.joined_on"
+            mask="YYYY-MM-DD" minimal today-btn no-unset
+            @update:model-value="(d: string | null) => { if (d) form.joined_on = d; pop = null }"
+          />
+        </q-popup-proxy>
+      </q-btn>
+    </div>
+    <div class="row justify-end q-gutter-sm q-mt-xs">
+      <q-btn dense flat no-caps color="grey-7" :label="t('common.cancel')" @click="adding = false" />
+      <q-btn
+        dense unelevated no-caps color="primary"
+        :disable="!canCreate"
+        :loading="busy"
+        :label="t('members.create')"
+        @click="create"
+      />
+    </div>
   </div>
 </template>
 
+<script lang="ts">
+/** 正挂着的那条「有几笔对不上」。放在模块上：收起这一块、去别的页再回来，也还收得掉它 */
+let gapNotice: { member: number; close: () => void } | null = null
+</script>
+
 <script setup lang="ts">
 import { useQuasar } from 'quasar'
-import { computed, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 
 import { api, errorText } from 'src/api/client'
 import type { Member } from 'src/api/types'
 import MemberAvatar from 'src/components/MemberAvatar.vue'
-import { todayJst } from 'src/date'
+import { shortDate, todayJst } from 'src/date'
 import { escapeHtml } from 'src/html'
 import { formatYen } from 'src/i18n'
 import { useAuth } from 'src/stores/auth'
 import { useBills } from 'src/stores/bills'
 import { useMeta } from 'src/stores/meta'
+import { holdReload } from 'src/unsaved'
 
 const { t } = useI18n()
 const $q = useQuasar()
@@ -168,12 +160,9 @@ const auth = useAuth()
 const bills = useBills()
 const router = useRouter()
 
-const open = ref(false)
 /** 哪个日期弹层开着（同一时刻只开一个） */
 const pop = ref<string | null>(null)
 
-/** 2026-09-01 → 2026/9/1 */
-const ymd = (d: string) => d.replace(/^(\d+)-0?(\d+)-0?(\d+)$/, '$1/$2/$3')
 /** q-date 的 options 拿到的是 2026/09/01 这种写法。搬走日不能早于入住日（后端也拦） */
 const slash = (d: string) => d.replace(/-/g, '/')
 
@@ -220,6 +209,11 @@ async function checkGaps(m: Member) {
   } catch {
     return
   }
+  // 上一条说的是改之前的情况（多半是误标了搬走、又撤回来）。只收同一个人的：别人那条说的事还在
+  if (gapNotice?.member === m.id) {
+    gapNotice.close()
+    gapNotice = null
+  }
   const view = bills.views.draft
   const gaps = (view?.bill.review?.membership_gaps ?? []).filter((g) => g.member_id === m.id)
   if (!gaps.length) return
@@ -236,7 +230,7 @@ async function checkGaps(m: Member) {
     const total = joined.reduce((n, g) => n + (amountOf.get(g.entry_id) ?? 0), 0)
     lines.push(t('members.gapJoined', { name: m.display_name, n: joined.length, amount: formatYen(total) }))
   }
-  $q.notify({
+  const close = $q.notify({
     type: 'warning',
     timeout: 0,
     multiLine: true,
@@ -245,15 +239,16 @@ async function checkGaps(m: Member) {
     actions: [
       {
         label: t('members.gapGo'),
-        color: 'warning',
+        color: 'dark',              // 提示条是橙底，字得用深的
         handler: () => {
           bills.tab = 'draft'
           void router.push({ name: 'bill' })
         },
       },
-      { label: t('common.confirm'), color: 'warning' },
+      { label: t('common.confirm'), color: 'dark' },
     ],
   })
+  gapNotice = { member: m.id, close }
 }
 
 function pickJoined(m: Member, d: string) {
@@ -274,7 +269,7 @@ function pickLeft(m: Member, d: string) {
   }
   $q.dialog({
     title: t('members.leaveTitle', { name: m.display_name }),
-    message: t('members.leaveConfirm', { name: m.display_name, date: ymd(d) }),
+    message: t('members.leaveConfirm', { name: m.display_name, date: shortDate(d) }),
     cancel: true,
     ok: { label: t('members.markLeft'), color: 'warning', flat: true },
   }).onOk(() => void save(m, { left_on: d }))
@@ -288,6 +283,7 @@ function undoLeft(m: Member) {
 const adding = ref(false)
 const busy = ref(false)
 const form = reactive({ display_name: '', name: '', password: '', joined_on: todayJst() })
+onBeforeUnmount(holdReload(() => adding.value && Boolean(form.display_name || form.name || form.password)))
 /** 和个人设置里改密码同一个下限（后端 MIN_PASSWORD_LEN） */
 const MIN_PASSWORD = 6
 const canCreate = computed(
@@ -347,7 +343,7 @@ async function create() {
 .date-pop { overflow: hidden; background: var(--nagaya-surface-2); }
 .date-pop :deep(.q-date) { box-shadow: none; border-radius: 0; }
 .pop-foot { border-top: 1px solid var(--nagaya-line); text-align: center; }
-.hint { border-top: 1px solid var(--nagaya-line); }
+.hint { padding: 10px 16px; border-top: 1px solid var(--nagaya-line); }
 .add-row {
   width: 100%;
   min-height: var(--nagaya-add-row-h);
@@ -359,20 +355,6 @@ async function create() {
   color: var(--nagaya-accent);
   cursor: pointer;
 }
-.add-form { border-top: 1px solid var(--nagaya-line); }
+.add-form { padding: 8px 16px; border-top: 1px solid var(--nagaya-line); }
 .form-row { min-height: 44px; }
-.field {
-  height: 36px;
-  border: none;
-  border-radius: var(--nagaya-r-sm);
-  outline: none;
-  background: var(--nagaya-fill);
-  font: inherit;
-  font-size: 16px;           /* 16 是 iOS 的底线：再小一点，聚焦时整页会被放大 */
-  color: inherit;
-  padding: 0 10px;
-  text-align: right;
-  width: 170px;
-}
-.field:focus { box-shadow: inset 0 0 0 1.5px var(--nagaya-accent); }
 </style>

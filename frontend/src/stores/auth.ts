@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 
-import { ApiError, api, setToken } from 'src/api/client'
+import { ApiError, api, getToken, setToken } from 'src/api/client'
 import type { Member } from 'src/api/types'
 import { setLang } from 'src/i18n'
 import { resetPrefs, syncPrefs } from 'src/prefs'
@@ -26,6 +26,32 @@ function cacheMe(m: Member | null) {
     else localStorage.removeItem(ME_KEY)
   } catch {
     /* 存不了不影响用 */
+  }
+}
+
+/** 登录证还剩不到这么多天就换一张。一张管 90 天，天天在用的人不该到点被踢出去 */
+const RENEW_BELOW_DAYS = 60
+
+/** token 是 JWT，到期时刻写在中间那段里。认不出来就当不用换 —— 照旧用到服务器说不行为止 */
+export function needsRenew(token: string, now = Date.now()): boolean {
+  try {
+    const body = token.split('.')[1]!.replace(/-/g, '+').replace(/_/g, '/')
+    const { exp } = JSON.parse(atob(body)) as { exp: number }
+    return exp * 1000 - now < RENEW_BELOW_DAYS * 86_400_000
+  } catch {
+    return false
+  }
+}
+
+async function renewIfOld() {
+  const old = getToken()
+  if (!old || !needsRenew(old)) return
+  try {
+    const { token } = await api.post<{ token: string }>('/api/auth/renew')
+    // 路上退出了、换人了、改了密码：手里已经不是那张了，别把旧身份塞回来
+    if (getToken() === old) setToken(token)
+  } catch {
+    /* 没换成：旧的还能用，下次开 app 再换 */
   }
 }
 
@@ -63,6 +89,7 @@ export const useAuth = defineStore('auth', () => {
       me.value = fresh
       cacheMe(fresh)
       setLang(fresh.lang)
+      void renewIfOld()
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
         // 401：client.ts 已经清了 token 并把人踢回登录页，这里跟着清干净

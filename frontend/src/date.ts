@@ -28,3 +28,35 @@ export const todayJst = (): string => JST.format(new Date())
  */
 export const jstDateOf = (utcTimestamp: string): string =>
   JST.format(new Date(utcTimestamp.endsWith('Z') ? utcTimestamp : `${utcTimestamp}Z`))
+
+/**
+ * 屏幕上的日期只有三种写法，都从这儿出：
+ *   dayLabel   一天一组的那条头：「今天 / 昨天 / 12月20日 周日」
+ *   shortDate  行里的小字：「12/20」
+ *   monthLabel 跨月那一条：「2026年11月」
+ * 不是今年的才写年份 —— 一屏里反复念「2026」没有用，跨了年不写又会认错
+ */
+type DateLang = 'zh' | 'ja'
+
+const WEEKDAY: Record<DateLang, string> = { zh: '日一二三四五六', ja: '日月火水木金土' }
+
+/** YYYY-MM-DD 当成一个日历日来算，不掺时区 */
+const atUtc = (date: string): Date => new Date(`${date}T00:00:00Z`)
+
+export function dayLabel(date: string, lang: DateLang, today: string = todayJst()): string {
+  const away = Math.round((atUtc(today).getTime() - atUtc(date).getTime()) / 86_400_000)
+  if (away === 0) return lang === 'ja' ? '今日' : '今天'
+  if (away === 1) return lang === 'ja' ? '昨日' : '昨天'
+  const [y, m, d] = date.split('-').map(Number) as [number, number, number]
+  const year = date.slice(0, 4) === today.slice(0, 4) ? '' : `${y}年`
+  const w = WEEKDAY[lang][atUtc(date).getUTCDay()]
+  return lang === 'ja' ? `${year}${m}月${d}日(${w})` : `${year}${m}月${d}日 周${w}`
+}
+
+export function shortDate(date: string, today: string = todayJst()): string {
+  const [y, m, d] = date.split('-') as [string, string, string]
+  return y === today.slice(0, 4) ? `${m}/${d}` : `${y}/${m}/${d}`
+}
+
+/** `ym` 是 YYYY-MM（给整串日期也行，只看前七位） */
+export const monthLabel = (ym: string): string => `${Number(ym.slice(0, 4))}年${Number(ym.slice(5, 7))}月`

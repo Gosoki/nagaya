@@ -103,21 +103,28 @@ async function setWeight(page: import('@playwright/test').Page, index: number, v
   await expect(wheel).toHaveAttribute('aria-valuenow', String(value))
 }
 
-/**
- * 加一项固定费。
- *
- * 入口在「更多 → 设置」里，不在账单那页的面板上 —— 面板只管这一期填多少钱，
- * 有哪几项是配置，两件事分开。
- */
+/** 设置页的各组默认都收着，按标题点开一组，返回它 */
+async function openFold(page: import('@playwright/test').Page, title: string) {
+  const fold = page.locator('.fold').filter({ has: page.locator('.set-label').getByText(title, { exact: true }) }).first()
+  await fold.locator('.fold-head').click()
+  await expect(fold.locator('.fold-body')).toBeVisible()
+  return fold
+}
+
 /** 固定费项目默认收起来（设置页天天要来的是上面几块），点开它 */
 async function openFixedCosts(page: import('@playwright/test').Page) {
-  await page.locator('.bill-section').filter({ hasText: '固定费项目' }).locator('.section-head').click()
+  await openFold(page, '固定费项目')
   await expect(page.locator('.add-row .new-name')).toBeVisible()
 }
 
+/**
+ * 加一项固定费。
+ *
+ * 入口在「设置」里，不在账单那页的面板上 —— 面板只管这一期填多少钱，
+ * 有哪几项是配置，两件事分开。
+ */
 async function addFixedCost(page: import('@playwright/test').Page, name: string) {
-  await page.goto('/entries')
-  await page.getByRole('tab', { name: '设置' }).click()
+  await page.goto('/settings')
   await openFixedCosts(page)
   await page.locator('.add-row .new-name').fill(name)
   await page.getByRole('button', { name: '加一项固定费' }).click()
@@ -149,8 +156,7 @@ test('记一笔：默认页就是它，且主操作在拇指区', async ({ page 
   // 不写死个数（加个「外食」就得改测试没意义），钉的是真正的规矩：
   // 固定费一个都不许出现，而且总数一行放得下 —— 这一屏的价值就在于按钮少。
   await expect(page.getByRole('button', { name: '日用' })).toBeVisible()
-  // 钉的是**分类网格里**没有固定费。整页搜名字会误伤 —— 网格底下那句
-  // 「房租 / 水电煤网在「账单」那页填」正是要把人指过去的，它当然会提到这些词
+  // 钉的是**分类网格里**没有固定费
   for (const monthly of ['房租', '电费', '燃气', '水费', '网费']) {
     await expect(page.locator('.cat-grid').getByRole('button', { name: monthly })).toHaveCount(0)
   }
@@ -211,7 +217,7 @@ test('分摊编辑器：实时算钱、合计对得上', async ({ page }) => {
   await page.screenshot({ path: 'e2e/shots/04-split.png' })
 })
 
-test('权重全填 0：把缺口报出来，而且存不了', async ({ page }) => {
+test('权重全填 0：把缺口报出来，点「记入账」只说缺什么、不存', async ({ page }) => {
   await login(page)
   await page.locator('input.amount').fill('12000')
   // 分类是必选的：不选的话后端拿不到分类默认规则，会悄悄掉回全员均分
@@ -226,12 +232,20 @@ test('权重全填 0：把缺口报出来，而且存不了', async ({ page }) =
 
   await expect(page.locator('.diff-line')).toBeVisible()
   await expect(page.locator('.diff-line')).toContainText('12,000')
-  await expect(page.getByRole('button', { name: '记入账' })).toBeDisabled()
+  // 按钮只是长得灰、点得动：点了要说出缺什么，而且一笔都不许真发出去
+  const posts: string[] = []
+  page.on('request', (q) => { if (q.method() === 'POST' && q.url().endsWith('/api/entries')) posts.push(q.url()) })
+  const save = page.getByRole('button', { name: '记入账' })
+  await expect(save).toHaveClass(/looks-off/)
+  await save.click()
+  await expect(page.locator('.q-notification')).toContainText('没人担这笔')
+  expect(posts, '分摊不平还把账发出去了').toEqual([])
+  await expect(page.locator('input.amount'), '填的不该被清掉').toHaveValue('12,000')
   await page.screenshot({ path: 'e2e/shots/08-all-zero.png' })
 
   await setWeight(page, 0, 1)             // 只要有一个人担，就自动配平
   await expect(page.locator('.diff-line')).toHaveCount(0)
-  await expect(page.getByRole('button', { name: '记入账' })).toBeEnabled()
+  await expect(save).not.toHaveClass(/looks-off/)
 })
 
 test('改日期不会把调好的分摊打回默认', async ({ page }) => {
@@ -245,8 +259,9 @@ test('改日期不会把调好的分摊打回默认', async ({ page }) => {
   // 判断参与人有没有变的，而按日期现算的参与人每次都是新数组
   await page.locator('.date-btn').click()
   await page.locator('.q-date button').filter({ hasText: /^15$/ }).first().click()
-  await page.keyboard.press('Escape')
+  // 点了某一天就自己收起来，不用再点一下外面
   await expect(page.locator('.q-date')).toHaveCount(0)
+  await expect(page.locator('.date-btn')).toContainText(/\d+\/15|今天/)
   await expect(page.locator('.share-col'), '换个日期不该把调好的分摊打回默认').toHaveText(before)
 })
 
@@ -254,15 +269,16 @@ test('账单 Tab 与账目列表', async ({ page }) => {
   await login(page)
 
   await page.getByRole('tab', { name: '账单' }).click()
-  await expect(page.getByText(/转账方案/)).toBeVisible()
+  await expect(page.getByText(/谁给谁/)).toBeVisible()
   // 底部 tab 的高亮要跟着路由走（q-tab 换成 q-route-tab 之前这里是坏的）
   await expect(page.getByRole('tab', { name: '账单' })).toHaveClass(/q-tab--active/)
   await expect(page.getByRole('tab', { name: '记一笔' })).toHaveClass(/q-tab--inactive/)
   await expectNoHorizontalScroll(page)
   await page.screenshot({ path: 'e2e/shots/05-balance.png', fullPage: true })
 
-  await page.getByRole('tab', { name: '更多' }).click()
-  await expect(page.locator('.q-page .q-item').first()).toBeVisible()
+  await page.getByRole('tab', { name: '流水' }).click()
+  await expect(page.locator('.entry-row').first()).toBeVisible()
+  await expect(page.getByRole('tab', { name: '流水' })).toHaveClass(/q-tab--active/)
   await expectNoHorizontalScroll(page)
   await page.screenshot({ path: 'e2e/shots/06-entries.png', fullPage: true })
 })
@@ -270,7 +286,7 @@ test('账单 Tab 与账目列表', async ({ page }) => {
 test('切日语：界面文案跟着换，用户录的分类名不翻译', async ({ page }) => {
   await page.goto('/login')
   await page.getByRole('button', { name: '日本語' }).click()
-  await expect(page.getByRole('button', { name: '入る' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'ログイン' })).toBeVisible()
   await page.screenshot({ path: 'e2e/shots/07-login-ja.png', fullPage: true })
 })
 
@@ -278,12 +294,12 @@ test('账单：期初/应担/应付对得上，转账方案能把人清零', asy
   await login(page)
   // 账单现在就是第二个 Tab，不用再从余额页绕一道
   await page.getByRole('tab', { name: '账单' }).click()
-  await expect(page.locator('.q-page .q-item').first()).toBeVisible()
+  await expect(page.locator('.per-member .member-row').first()).toBeVisible()
 
   // 每人的「应收/应付」加起来必须是 0 —— 账单上直接看得见的那条恒等式。
-  // **只扫「每人」那一块**：拿全页的 .q-item 去找粗体金额，会把固定费的合计行
+  // **只扫「每人」那一块**：拿全页的行去找粗体金额，会把固定费的合计行
   // 之类也算进来，然后红在一个跟恒等式毫无关系的地方
-  const signed = await page.locator('.per-member .q-item').evaluateAll((items) =>
+  const signed = await page.locator('.per-member .member-row').evaluateAll((items) =>
     items.map((el) => {
       // .closing 是「这一行的结论」那个数字，专门给它一个类名 ——
       // 原来抓的是 .text-weight-medium，那是个通用样式类，换个字重就断
@@ -297,7 +313,7 @@ test('账单：期初/应担/应付对得上，转账方案能把人清零', asy
     .toBeGreaterThanOrEqual(2)
   expect(signed.reduce((a, b) => a + b, 0), '账单上应收与应付对不上').toBe(0)
 
-  await expect(page.getByText(/转账方案/)).toBeVisible()
+  await expect(page.getByText(/谁给谁/)).toBeVisible()
   await expectNoHorizontalScroll(page)
   await page.screenshot({ path: 'e2e/shots/09-bill.png' })
 })
@@ -315,9 +331,11 @@ test('出账单：划一条线，之后记的账进下一张', async ({ page }) 
   // 距上次出账不到 20 天时「包括固定费」默认不勾（D29）。这条用例要的是「全扫进去」，
   // 所以显式确认勾上 —— 不然跑过一轮 E2E 之后它会红在「草稿没清空」上，
   // 看起来像出账坏了，其实是那个默认值在起作用
-  const withMonthly = page.locator('.q-dialog .q-checkbox')
+  const ask = page.locator('.q-dialog')
+  await expect(ask, '点下去之前先说清这张有多大').toContainText(`¥${draftTotal.toLocaleString('en-US')}`)
+  const withMonthly = ask.locator('.q-checkbox')
   if ((await withMonthly.getAttribute('aria-checked')) !== 'true') await withMonthly.click()
-  await page.getByRole('button', { name: '确定' }).click()
+  await ask.getByRole('button', { name: '出账单' }).click()
 
   // 出完账立刻弹出「谁给谁多少」。**以前这个框根本看不见** —— 那会儿出完账要
   // router.push 去另一条路由，整个页面连着这个框一起被卸载掉了。
@@ -416,11 +434,11 @@ test('PWA 产物齐全：manifest 与 service worker 都在', async ({ page }) =
 test('完整闭环：出账单 → 点「确认已完成」→ 那个人归零', async ({ page }) => {
   await login(page)
   await page.goto('/bill')
-  await expect(page.getByText(/转账方案/)).toBeVisible()
+  await expect(page.getByText(/谁给谁/)).toBeVisible()
 
   // 卡片上是「转出方 → 转入方」加一行金额。转完钱归零的是转出方那个人。
-  const firstCard = page.locator('.q-card').first()
-  const pair = (await firstCard.locator('.text-caption').first().textContent())!.trim()
+  const firstCard = page.locator('.transfer').first()
+  const pair = (await firstCard.locator('.names').textContent())!.trim()
   const who = pair.split(/\s+/)[0]!
   const amount = Number((await firstCard.locator('.tr-amount').textContent())!.replace(/[^\d]/g, ''))
   expect(amount, '转账卡片上没读到金额，多半是选择器过期了').toBeGreaterThan(0)
@@ -428,11 +446,11 @@ test('完整闭环：出账单 → 点「确认已完成」→ 那个人归零',
   // 按钮上写的是「确认已完成」—— 它是个动作，不是状态标签
   await firstCard.getByRole('button', { name: '确认已完成' }).click()
   await page.locator('.q-dialog input').fill(String(amount))
-  await page.getByRole('button', { name: '确定' }).click()
+  await page.locator('.q-dialog').getByRole('button', { name: '记下' }).click()
   await expect(page.locator('.q-dialog')).toHaveCount(0)
 
   // 结清之后这个人应该显示「已结清」，而且账单上应收应付仍然相抵
-  const row = page.locator('.q-item').filter({ hasText: who })
+  const row = page.locator('.per-member .member-row').filter({ hasText: who })
   await expect(row.getByText('已结清')).toBeVisible()
   await page.screenshot({ path: 'e2e/shots/12-bill-settled.png' })
 
@@ -552,10 +570,16 @@ test('账单页在固定费下面也列出本期其他开销', async ({ page }) 
   }
 
   await page.getByRole('tab', { name: '账单' }).click()
-  await expect(page.getByText('本期其他')).toBeVisible()
-  await expect(page.getByText('E2E日用品')).toBeVisible()
-  // 固定费不该在这里重复出现 —— 它在上面那块
   const others = page.locator('.others')
+  await expect(others).toContainText('其他开销')
+  // 默认按分类收着，点开那一类才列明细
+  await others.locator('.cat-row').filter({ hasText: '日用' }).click()
+  await expect(others.locator('.entry').filter({ hasText: 'E2E日用品' })).toContainText('1,980')
+  // 固定费不该在这里重复出现 —— 它在上面那块
+  await expect(others.getByText('房租')).toHaveCount(0)
+  // 换成按时间：一样有它、一样没有固定费
+  await others.getByRole('button', { name: '按时间' }).click()
+  await expect(others.locator('.entry').filter({ hasText: 'E2E日用品' })).toBeVisible()
   await expect(others.getByText('房租')).toHaveCount(0)
   await expectNoHorizontalScroll(page)
   await page.screenshot({ path: 'e2e/shots/17-bill-others.png', fullPage: true })
@@ -593,7 +617,7 @@ test('固定项可以删掉，而且删错了能撤销', async ({ page }) => {
   // 删除入口在展开区里，不在行头 —— 行头有金额框，误触成本太高
   await page.locator('.q-expansion-item').filter({ hasText: 'E2E受信料' }).locator('[role="button"]').first().click()
   await page.getByRole('button', { name: '删掉这一项' }).click()
-  await page.getByRole('button', { name: '确定' }).click()
+  await page.locator('.q-dialog').getByRole('button', { name: '删除' }).click()
   await expect(page.locator('.q-dialog')).toHaveCount(0)
   // 断言收窄到列表：删除后的通知文案里也含项目名（「已删掉「E2E受信料」」），
   // 用 getByText 扫全页会把通知也数进去
@@ -632,7 +656,7 @@ test('删掉一项固定费，本期已录的那笔账仍然留在账单上', as
   await page.getByRole('button', { name: '删掉这一项' }).click()
   // 有已录金额时要说清楚那笔账不会跟着消失
   await expect(page.locator('.q-dialog')).toContainText('4,200')
-  await page.getByRole('button', { name: '确定' }).click()
+  await page.locator('.q-dialog').getByRole('button', { name: '删除' }).click()
   await expect(page.locator('.q-dialog')).toHaveCount(0)
 
   // **那一行要留着，而且要说明白自己是什么状态。**
@@ -664,7 +688,7 @@ test('账单 Tab 上就能看到并填固定费', async ({ page }) => {
   // 固定费和账单在同一屏：钱的数字和分摊结果一眼都在
   await expect(page.getByText('本期固定费')).toBeVisible()
   await expect(page.locator('.amount-input').first()).toBeVisible()
-  await expect(page.getByText(/转账方案/)).toBeVisible()
+  await expect(page.getByText(/谁给谁/)).toBeVisible()
   await expectNoHorizontalScroll(page)
   await page.screenshot({ path: 'e2e/shots/16-bill-tab.png', fullPage: true })
 })
@@ -700,10 +724,10 @@ test('点一条账目进去改：金额改得动，自定义分摊不会被打�
   // 改金额存回去
   await page.locator('input.amount').fill('4500')
   await page.getByRole('button', { name: '保存', exact: true }).click()
-  await expect(page.locator('.q-notification')).toContainText('已记下')
+  await expect(page.locator('.q-notification')).toContainText('已保存')
 
   await page.goto('/entries')
-  await expect(page.locator('.q-item').filter({ hasText: 'E2E改这笔' })).toContainText('4,500')
+  await expect(page.locator('.entry-row').filter({ hasText: 'E2E改这笔' })).toContainText('4,500')
 
   // 分摊照旧按「少担 600」算：(4500+600)/3 = 1700，那个人 1100
   const rows = await (await page.request.get('/api/entries?limit=20', { headers })).json()
@@ -719,13 +743,13 @@ test('账目里点固定费去固定费那一屏，点日常开销才进单笔�
   // 固定费是一整屏一起看的东西 —— 从账目点开也得是那一屏，
   // 否则同一个 房租 从账单点和从账目点会落到两套界面上
   await page.goto('/entries')
-  await page.locator('.q-item').filter({ hasText: '房租' }).first().click()
+  await page.locator('.entry-row').filter({ hasText: '房租' }).first().click()
   await expect(page).toHaveURL(/\/monthly/)
   await expect(page.getByText('本期固定费')).toBeVisible()
 
   // 日常开销一笔就是一笔，还是进单笔编辑页
   await page.goto('/entries')
-  await page.locator('.q-item').filter({ hasText: '火锅食材' }).first().click()
+  await page.locator('.entry-row').filter({ hasText: '火锅食材' }).first().click()
   await expect(page).toHaveURL(/\/entry\/\d+/)
   await expect(page.getByText('改这一笔')).toBeVisible()
 })
@@ -865,7 +889,7 @@ test('没选分类：写了备注就记成兜底分类，两样都没有才弹�
   // 顺带验一下 Quasar 自带的按钮也是中文的（默认是英文 CANCEL / OK）
   await expect(page.locator('.q-dialog')).toContainText('取消')
   await page.locator('.q-dialog input').fill('E2E弹框补的')
-  await page.getByRole('button', { name: '确定' }).click()
+  await page.locator('.q-dialog').getByRole('button', { name: '记入账' }).click()
   await expect(page.locator('.q-dialog')).toHaveCount(0)
   await expect(page.locator('.q-notification')).toContainText('已记下')
 
@@ -982,7 +1006,6 @@ test('固定费项目在设置里管：加、删、和上期一样', async ({ pa
   await page.request.patch(`/api/categories/${(await catOf('房租')).id}`,
     { headers, data: { same_as_last: false } })
 
-  await page.getByRole('tab', { name: '更多' }).click()
   await page.getByRole('tab', { name: '设置' }).click()
   await openFixedCosts(page)
   await expect(page.locator('.fixed-row[data-name="房租"]')).toBeVisible()
@@ -1026,7 +1049,7 @@ test('固定费项目在设置里管：加、删、和上期一样', async ({ pa
   // 行里有两个按钮（删除、谁付的），按 aria-label 精确点删除那个
   await page.locator('.fixed-row[data-name="E2E停车位"]')
     .getByRole('button', { name: '删掉这一项' }).click()
-  await page.getByRole('button', { name: '确定' }).click()
+  await page.locator('.q-dialog').getByRole('button', { name: '删除' }).click()
   await expect(page.locator('.fixed-row[data-name="E2E停车位"]')).toHaveCount(0)
   expect((await catOf('E2E停车位')).archived).toBe(true)
 
@@ -1174,7 +1197,7 @@ test('结账按钮只在「此刻还欠着」时出现，而且说得出还差�
   try {
     await page.goto(`/bill/${target!.st}`)
     const left = target!.tr.amount - target!.paid - bump
-    const card = page.locator('.q-card').filter({ hasText: `¥${target!.tr.amount.toLocaleString('en-US')}` }).first()
+    const card = page.locator('.transfer').filter({ hasText: `¥${target!.tr.amount.toLocaleString('en-US')}` }).first()
     await expect(card, '卡片上要写清已经转了多少、还差多少')
       .toContainText(`¥${left.toLocaleString('en-US')}`)
     // 按钮预填的也得是还差的数，不是全额
@@ -1195,8 +1218,8 @@ test('结清了的账单：绿标就占状态那一格，自己那笔写「已�
 
   await page.goto(`/bill/${settled.id}`)
   await expect(page.locator('.head .pick')).toContainText(settled.label)
-  // 绿标就在日期那一行的右头 —— 原来它自己占一整行，右头写的是「请于每月 N 号前结清」
-  const status = page.locator('.head .row').nth(1)
+  // 绿标就在名字那一行的右头 —— 原来它自己占一整行，右头写的是「请于每月 N 号前结清」
+  const status = page.locator('.head-top')
   await expect(status.locator('.chip.ok')).toHaveText('已结清')
   await expect(page.locator('.head'), '结算日提醒撤了').not.toContainText('号前结清')
   // 钱早就转过了：这一格不许再印一个看着还欠着的数字，而且不许用报警色
@@ -1212,7 +1235,7 @@ test('结清了的账单：绿标就占状态那一格，自己那笔写「已�
   const open = all.find((s: { settled: boolean }) => !s.settled)
   expect(open, '种子数据里该有没结清的账单').toBeTruthy()
   await page.goto(`/bill/${open.id}`)
-  await expect(page.locator('.head .row').nth(1)).toContainText('未结清')
+  await expect(page.locator('.head-top')).toContainText('未结清')
   await expect(page.locator('.mine')).toContainText('¥')
   expect(await headH(), '两张单子的头块该一样高').toBe(settledHead)
 
@@ -1262,7 +1285,7 @@ test('备忘：固定费那几项常驻，自己也能加；就在「记一笔�
 
   // 删掉
   await rowOf('E2E备用钥匙').getByRole('button').click()
-  await page.getByRole('button', { name: '确定' }).click()
+  await page.locator('.q-dialog').getByRole('button', { name: '删除' }).click()
   await expect(rowOf('E2E备用钥匙')).toHaveCount(0)
 
   // 切回支出：还是同一个地址，表单原样在
@@ -1276,9 +1299,8 @@ test('备忘：固定费那几项常驻，自己也能加；就在「记一笔�
   await page.getByRole('tab', { name: '记一笔' }).click()
   await expect(page.locator('input.amount')).toBeVisible()
 
-  // 备忘搬走之后，「更多」那排只剩两个
-  await page.getByRole('tab', { name: '更多' }).click()
-  await expect(page.locator('.bill-tabs .q-tab')).toHaveText(['流水', '设置'])
+  // 底栏就这四格，备忘不占一格
+  await expect(page.locator('.nav-tabs .q-tab__label')).toHaveText(['记一笔', '账单', '流水', '设置'])
 })
 
 test('应用名字和图标：改完页签标题和清单当场跟着变', async ({ page }) => {
@@ -1287,15 +1309,13 @@ test('应用名字和图标：改完页签标题和清单当场跟着变', async
   // 先清干净：这一条会往库里写名字，跑过一轮之后不清的话「改之前」就已经是它了
   await page.request.put('/api/settings/app_name', { headers, data: { value: '' } })
 
-  await page.goto('/entries')
-  await page.getByRole('tab', { name: '设置' }).click()
-  const card = page.locator('.bill-section').filter({ hasText: '应用' })
-  await expect(card).toBeVisible()
+  await page.goto('/settings')
+  await expect(page.locator('.fold-head').first()).toBeVisible()
   const before = await page.title()
   expect(before, '没设名字时用打包时那个').toBe('長屋 nagaya')
 
-  // 这张卡默认收着（名字和图标是定一次就不动的东西），先点开
-  await card.locator('.section-head').click()
+  // 这一组默认收着（名字和图标是定一次就不动的东西），先点开
+  const card = await openFold(page, '应用名和图标')
   const name = card.locator('input[type=text]')
   await expect(name).toBeVisible()
   await name.fill('三丁目の家計')
@@ -1320,12 +1340,12 @@ test('设置面板：照后端的声明渲染，改完当场落库', async ({ pa
     (await (await page.request.get('/api/settings', { headers })).json())
       .find((s: { key: string }) => s.key === key)?.value
 
-  await page.getByRole('tab', { name: '更多' }).click()
   await page.getByRole('tab', { name: '设置' }).click()
-  // 系统设置默认收起 —— 这一页天天要来的是上面的个人设置
+  // 系统设置分在三组里，默认都收着 —— 这一页天天要来的是上面的个人设置
+  await expect(page.locator('.fold-head').first()).toBeVisible()
   await expect(page.locator('.setting-row')).toHaveCount(0)
-  await page.getByText('系统设置').click()
-  // 面板不写死项目：后端声明里有几条就渲染几条
+  for (const group of ['记账规则', '提醒与核对', '备份']) await openFold(page, group)
+  // 面板不写死项目：后端声明里有几条，三组加起来就渲染几条（漏标 group 的会在这儿少一条）
   const spec = await (await page.request.get('/api/settings', { headers })).json()
   // hidden 的那几项有自己的卡片（App 名字和图标），通用面板里不渲染 ——
   // 渲染了就等于同一个值有两个入口，改哪个都对不上
@@ -1366,8 +1386,10 @@ test('个人设置：头像色 / 昵称 / 语言 / 改密码', async ({ page }) 
   const me = async () => (await (await page.request.get('/api/auth/me', { headers })).json())
   const before = await me()
 
-  await page.getByRole('tab', { name: '更多' }).click()
   await page.getByRole('tab', { name: '设置' }).click()
+
+  // 头像、颜色、昵称、密码都收在头一行里，点开才有
+  await page.locator('.who').click()
 
   // 头像色：全站的头像都读它。挑一个**当前没选中**的 —— 写死下标的话，
   // 碰巧就是现在这个色时点了等于没点，测试会红在一个跟功能无关的地方
@@ -1375,26 +1397,27 @@ test('个人设置：头像色 / 昵称 / 语言 / 改密码', async ({ page }) 
   await expect.poll(async () => (await me()).color).not.toBe(before.color)
 
   // 昵称
-  const nick = page.locator('.profile-row').filter({ hasText: '昵称' }).locator('.field')
+  const nick = page.locator('.edit .set-row').filter({ hasText: '昵称' }).locator('.set-input')
   await nick.fill('E2E改过的名字')
   await nick.blur()
   await expect.poll(async () => (await me()).display_name).toBe('E2E改过的名字')
 
   // 语言：原来只有登录页上换得了，登录之后就再也找不到
   await page.getByRole('button', { name: '日本語' }).click()
-  await expect(page.locator('.bill-tabs .q-tab').first()).toHaveText('明細')
+  await expect(page.locator('.nav-tabs .q-tab__label').nth(2)).toHaveText('明細')
   await page.getByRole('button', { name: '中文' }).click()
-  await expect(page.locator('.bill-tabs .q-tab').first()).toHaveText('流水')
+  await expect(page.locator('.nav-tabs .q-tab__label').nth(2)).toHaveText('流水')
 
   // 改密码要先报出旧的 —— 手机搁桌上没锁屏，别人顺手就能改掉
   await page.getByRole('button', { name: '修改' }).click()
-  const pw = page.locator('.profile-row').filter({ hasText: '密码' })
-  await pw.locator('input[type="password"]').first().fill('wrong-one')
-  await pw.locator('input[type="password"]').nth(1).fill(TEMP_PASSWORD)
+  const pw = page.locator('.creds')
+  await pw.getByLabel('新密码').fill(TEMP_PASSWORD)
+  await expect(pw.getByRole('button', { name: '保存' }), '没报旧密码就不许存').toBeDisabled()
+  await pw.getByLabel('当前密码').fill('wrong-one')
   await pw.getByRole('button', { name: '保存' }).click()
   await expect(page.locator('.q-notification')).toContainText('当前密码不对')
 
-  await pw.locator('input[type="password"]').first().fill(PASSWORD)
+  await pw.getByLabel('当前密码').fill(PASSWORD)
   await pw.getByRole('button', { name: '保存' }).click()
   // 按内容找，不按位置找：上一条报错还没消失，.last() 抓到的可能是它
   await expect(page.locator('.q-notification').filter({ hasText: '密码改好了' })).toBeVisible()
@@ -1433,10 +1456,9 @@ test('换头像：传一张照片，全站跟着换；撤掉就回色圆', async
   // 而头像只能自己删，afterEach 用的是 go 的身份，替 kan 收拾不了
   await page.request.delete(`/api/members/${(await me()).id}/avatar`, { headers })
 
-  await page.getByRole('tab', { name: '更多' }).click()
-  await page.getByRole('tab', { name: '设置' }).click()
-  await page.reload()
-  await page.getByRole('tab', { name: '设置' }).click()
+  await page.goto('/settings')      // 整页重开：本机缓存里可能还是删之前的头像
+  await page.locator('.who').click()
+  await expect(page.locator('.avatar-btn')).toBeVisible()
   await expect(page.locator('.avatar-btn img')).toHaveCount(0)
 
   // 指明是头像那个输入：这一页上还有「应用图标」那张卡，也有一个文件输入
@@ -1458,12 +1480,12 @@ test('换头像：传一张照片，全站跟着换；撤掉就回色圆', async
   // 不数全局的 img 张数 —— 别人也可能设了头像，那跟这条用例没关系
   await page.getByRole('tab', { name: '账单' }).click()
   await expect(
-    page.locator('.per-member .q-item').filter({ hasText: 'Kan' }).locator('img'),
+    page.locator('.per-member .member-row').filter({ hasText: 'Kan' }).locator('img'),
   ).toHaveCount(1)
 
   // 撤掉，回到那个带首字的色圆
-  await page.getByRole('tab', { name: '更多' }).click()
   await page.getByRole('tab', { name: '设置' }).click()
+  await page.locator('.who').click()
   await page.getByRole('button', { name: '用回色圆' }).click()
   await expect(page.locator('.avatar-btn img')).toHaveCount(0)
   expect((await me()).avatar).toBeNull()
@@ -1484,24 +1506,39 @@ test('账目筛选：按分类/付款人筛，并给出筛选后的合计', asyn
   // 光等「第一行出现」就开始数，会数到一半就往下走（真发生过，数到 5）
   await expect(rows).toHaveCount(all)
 
+  // 该剩几条、合计多少，照后端那份自己算一遍（筛选写进地址，列表晚一拍才换，读一次会读到旧的）
+  type Row = { category_id: number | null; payer_id: number; amount_jpy: number }
+  const list: Row[] = await (await page.request.get('/api/entries?limit=500', { headers })).json()
+  const food = (await (await page.request.get('/api/categories', { headers })).json())
+    .find((c: { name: string }) => c.name === '伙食').id
+  const kan = (await (await page.request.get('/api/members', { headers })).json())
+    .find((m: { display_name: string }) => m.display_name === 'Kan').id
+  const sumText = (rs: Row[]) => `支出 ¥${rs.reduce((n, e) => n + e.amount_jpy, 0).toLocaleString('en-US')}`
+
   // 按分类筛
+  const byCat = list.filter((e) => e.category_id === food)
+  expect(byCat.length, '筛完应当比全部少').toBeLessThan(all)
   await page.locator('.chip').nth(1).click()
   await page.locator('.q-menu .q-item').filter({ hasText: '伙食' }).first().click()
-  await expect(page.locator('.filter-bar')).toContainText('合计')
-  const byCat = await rows.count()
-  expect(byCat, '筛完应当比全部少').toBeLessThan(all)
+  await expect(rows).toHaveCount(byCat.length)
+  await expect(page.locator('.sum-line')).toContainText(`${byCat.length} 笔`)
+  await expect(page.locator('.sum-line')).toContainText(sumText(byCat))
 
   // 再叠一个付款人：交集，只会更少
+  const both = byCat.filter((e) => e.payer_id === kan)
+  expect(both.length, '种子数据里 Kan 该付过伙食').toBeGreaterThan(0)
+  expect(both.length, '两个条件是交集').toBeLessThan(byCat.length)
   await page.locator('.chip').nth(2).click()
   await page.locator('.q-menu .q-item').filter({ hasText: 'Kan' }).first().click()
-  expect(await rows.count(), '两个条件是交集').toBeLessThanOrEqual(byCat)
+  await expect(rows).toHaveCount(both.length)
+  await expect(page.locator('.sum-line')).toContainText(sumText(both))
 
   // 筛选状态下不该混进「出了一次账单」那种行 —— 它不是账目
   await expect(page.locator('.statement-row')).toHaveCount(0)
 
   // 清除
-  await page.locator('.filter-bar .q-btn').click()
-  await expect(page.locator('.filter-bar')).not.toContainText('合计')
+  await page.locator('.filter-bar .clear').click()
+  await expect(page.locator('.sum-line')).toHaveCount(0)
   await expect(rows).toHaveCount(all)
 })
 
@@ -1560,12 +1597,11 @@ test('删掉一笔账：能撤销，撤销之后余额原样回来', async ({ pa
   await page.goto('/')
   // 按真实路径点进去（账目列表 → 那一条），不是直接 goto 编辑页 ——
   // 直接 goto 会让随后的 router.back() 跨文档整页重载，把 toast 冲掉
-  await page.getByRole('tab', { name: '更多' }).click()
   await page.getByRole('tab', { name: '流水' }).click()
   await page.locator('.entry-row').filter({ hasText: 'E2E待删' }).first().click()
   await expect(page.getByText('改这一笔')).toBeVisible()
   await page.getByRole('button', { name: '删除' }).click()
-  await page.getByRole('button', { name: '确定' }).click()
+  await page.locator('.q-dialog').getByRole('button', { name: '删除' }).click()
 
   // **删掉一笔真金白银的账必须有后悔药。** 后端一直是软删，restore 端点也一直在，
   // 只是前端从没接过 —— 对比一下：删一个固定费**项目**（只是归档分类）反而有 6 秒撤销
@@ -1582,7 +1618,7 @@ test('删掉一笔账：能撤销，撤销之后余额原样回来', async ({ pa
   await page.request.delete(`/api/entries/${made.id}`, { headers })   // 收尾
 })
 
-test('出账后改一笔：那张账单要打出「被改过」，而且复制出来的文本里也有', async ({ page }) => {
+test('出账后改一笔：那张账单要打出「被改过」，而且分享 / 复制出去的文本里也有', async ({ page }) => {
   await login(page)
   const headers = { Authorization: `Bearer ${await page.evaluate(() => localStorage.getItem('nagaya.token'))}` }
   const cats = await (await page.request.get('/api/categories', { headers })).json()
@@ -1599,14 +1635,23 @@ test('出账后改一笔：那张账单要打出「被改过」，而且复制�
   await page.request.patch(`/api/entries/${mine.id}?version=${mine.version}`,
     { headers, data: { amount_jpy: 9_000 } })
 
-  // 剪贴板换成替身：复制出去的字存进 window.__copied。原来是复制完再 readText 读回来，
-  // 可 WebKit 下 readText 一律 NotAllowedError —— 断言写成了 `if (text)`，于是这条从来没真断过
+  // 剪贴板和系统分享都换成替身：发出去的字存进 window.__copied / __shared。原来是复制完再 readText 读回来，
+  // 可 WebKit 下 readText 一律 NotAllowedError —— 断言写成了 `if (text)`，于是这条从来没真断过。
+  // 分享那个替身收下字就报错：手机上先走分享，系统不让时要退回复制，一次点击两条路都走到
   await page.addInitScript(() => {
-    const w = window as unknown as { __copied: string[] }
+    const w = window as unknown as { __copied: string[]; __shared: string[] }
     w.__copied = []
+    w.__shared = []
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: { writeText: async (s: string) => void w.__copied.push(s) },
+    })
+    Object.defineProperty(navigator, 'share', {
+      configurable: true,
+      value: async (d: { text: string }) => {
+        w.__shared.push(d.text)
+        throw new Error('系统不让分享')
+      },
     })
   })
   await page.goto('/bill')
@@ -1624,12 +1669,12 @@ test('出账后改一笔：那张账单要打出「被改过」，而且复制�
   await expect(dialog).toContainText('9,000')     // 现在
   await dialog.getByRole('button', { name: '确定' }).click()
 
-  // 复制出去的那份才是「用户手里那份」，屏幕上有的它也得有
-  await page.getByRole('button', { name: '复制账单' }).click()
-  await expect
-    .poll(() => page.evaluate(() => (window as unknown as { __copied?: string[] }).__copied?.at(-1) ?? ''),
-      { message: '复制文本里也要说明这张被改过' })
-    .toContain('出账后被改过')
+  // 发出去的那份才是「用户手里那份」，屏幕上有的它也得有
+  await page.getByRole('button', { name: '分享账单' }).click()
+  const sent = (key: '__copied' | '__shared') =>
+    page.evaluate((k) => (window as unknown as Record<string, string[] | undefined>)[k]?.at(-1) ?? '', key)
+  await expect.poll(() => sent('__shared'), { message: '分享文本里也要说明这张被改过' }).toContain('出账后被改过')
+  await expect.poll(() => sent('__copied'), { message: '分享不成要退回复制，文本一样' }).toBe(await sent('__shared'))
 })
 
 test('帮买：转账页里点亮开关，记成只算那个人的支出；再点灭就变回转账', async ({ page }) => {
@@ -1687,7 +1732,7 @@ test('帮买：转账页里点亮开关，记成只算那个人的支出；再�
   await page.locator('.help-toggle').click()
   await expect(page.locator('.field', { hasText: '转给谁' })).toBeVisible()
   await page.getByRole('button', { name: '保存', exact: true }).click()
-  await expect(page.locator('.q-notification')).toContainText('已记下')
+  await expect(page.locator('.q-notification')).toContainText('已保存')
   const back = await (await page.request.get(`/api/entries/${saved.id}`, { headers })).json()
   expect(back.kind).toBe('settlement')
   expect(back.to_member_id).toBe(kan)
@@ -1700,9 +1745,8 @@ test('离家模式：成员管理里替人开，新记的伙食默认不算他�
   const zen = (await members()).find((m) => m.display_name === 'Zen')!
   try {
     // 谁都能替别人开：go 给 Zen 开
-    await page.getByRole('tab', { name: '更多' }).click()
     await page.getByRole('tab', { name: '设置' }).click()
-    await page.locator('.bill-section').filter({ hasText: '人在住' }).locator('.section-head').click()
+    await openFold(page, '成员')
     const row = page.locator('.member-row[data-name="Zen"]')
     await row.locator('.away-btn').click()
     await expect(row.locator('.away-btn')).toContainText('离家中')
@@ -1731,9 +1775,665 @@ test('离家模式：成员管理里替人开，新记的伙食默认不算他�
     // Zen 自己的屏幕：顶上挂着离家模式，功能照常
     await page.evaluate(() => localStorage.clear())
     await login(page, 'zen')
-    await expect(page.locator('.away-bar')).toContainText('离家模式')
+    await expect(page.locator('.away-bar')).toContainText('离家中')
     await expect(page.getByRole('button', { name: '记入账' })).toBeVisible()
   } finally {
     await page.request.patch(`/api/members/${zen.id}`, { headers, data: { away: false } })
   }
+})
+
+/** 拿当前登录的人的身份直接调接口，准备前提和核对落库用 */
+async function authHeaders(page: import('@playwright/test').Page) {
+  return { Authorization: `Bearer ${await page.evaluate(() => localStorage.getItem('nagaya.token'))}` }
+}
+
+/** 直接 POST 一笔日常支出（绕过界面准备前提），返回落库的那笔 */
+async function postExpense(
+  page: import('@playwright/test').Page, category: string, amount: number, title: string,
+) {
+  const headers = await authHeaders(page)
+  const cats = await (await page.request.get('/api/categories', { headers })).json()
+  const r = await page.request.post('/api/entries', {
+    headers,
+    data: {
+      kind: 'expense', date: '2026-09-21', amount_jpy: amount, payer_id: 1, title,
+      category_id: cats.find((c: { name: string }) => c.name === category).id,
+    },
+  })
+  expect(r.ok(), '前提没造出来').toBe(true)
+  return r.json()
+}
+
+test('登录过期：重新登录之后「记入账」和「出账单」都还在', async ({ page }) => {
+  // token 过期那条路上布局和页面是同一拍挂载的，操作条 Teleport 进底栏会找不到地方，整条不见
+  await login(page)
+  // 等开机那几发请求都回来再弄坏：有一发还没发出去的话，它先吃到 401，人还没点就被带走了
+  const breakToken = async () => {
+    await page.waitForLoadState('networkidle')
+    await page.evaluate(() => localStorage.setItem('nagaya.token', 'broken'))
+  }
+  const relogin = async () => {
+    await expect(page).toHaveURL(/\/login/)
+    await page.getByLabel('用户名').fill(USER)
+    await page.getByLabel('密码').fill(PASSWORD)
+    await page.getByRole('button', { name: '进入' }).click()
+  }
+
+  // 站在记一笔上过期：点「记入账」吃到 401
+  await page.locator('input.amount').fill('640')
+  await page.getByRole('button', { name: '日用' }).click()
+  await breakToken()
+  await page.getByRole('button', { name: '记入账' }).click()
+  await relogin()
+  await expect(page.getByRole('button', { name: '记入账' })).toBeInViewport()
+  await expect(page.getByText('有 1 笔没提交'), '过期那一刻记的那笔不能丢').toBeVisible()
+
+  // 站在账单上过期：登录完回到账单，不是落在记一笔
+  await breakToken()
+  await page.getByRole('tab', { name: '账单' }).click()
+  await relogin()
+  await expect(page).toHaveURL(/\/bill$/)
+  await expect(page.getByRole('button', { name: '出账单' })).toBeInViewport()
+  await page.getByRole('tab', { name: '记一笔' }).click()
+  await expect(page.getByRole('button', { name: '记入账' })).toBeInViewport()
+})
+
+test('展开一项固定费：每个人的比例轮子停在真实值上', async ({ page }) => {
+  // 轮子是收着时挂上的，那会儿宽度是 0、滚不动 —— 展开后停在 0 上，看着像谁都不参与
+  await login(page)
+  await page.goto('/bill')
+  const row = page.locator('.q-expansion-item').filter({ hasText: '网费' })
+  await row.locator('.name-line').click()
+  const wheels = row.locator('.wheel')
+  await expect(wheels.first()).toBeVisible()
+  await expect(wheels).toHaveCount(3)
+  const read = () =>
+    wheels.evaluateAll((els) =>
+      els.map((e) => ({ shown: Math.round(e.scrollLeft / 32), real: Number(e.getAttribute('aria-valuenow')) })),
+    )
+  await expect.poll(read).toEqual([1, 1, 1].map((n) => ({ shown: n, real: n })))
+})
+
+test('滚动位置：换一格从顶上看起，从编辑页返回停在原来那一行', async ({ page }) => {
+  await login(page)
+  // 先去一趟账单：有缓存之后它一出来就是整页高。第一次进是矮矮的骨架，怎么都落在顶上，验不出来
+  await page.getByRole('tab', { name: '账单' }).click()
+  await expect(page.locator('.per-member .member-row')).toHaveCount(3)
+  await page.getByRole('tab', { name: '流水' }).click()
+  const row = page.locator('.entry-row').filter({ hasText: '夏日凉面' })
+  await row.scrollIntoViewIfNeeded()
+  const y = () => page.evaluate(() => Math.round(window.scrollY))
+  const at = await y()
+  expect(at, '没滚下去，这条就什么都没验').toBeGreaterThan(300)
+
+  await row.click()
+  await expect(page.getByText('改这一笔')).toBeVisible()
+  await page.getByRole('button', { name: '返回' }).click()
+  await expect(row).toBeInViewport()
+  await expect.poll(y, { message: '返回该停在原来的位置' }).toBe(at)
+
+  await page.getByRole('tab', { name: '账单' }).click()
+  await expect(page.locator('.head')).toBeInViewport()
+  await expect.poll(y, { message: '账单该从顶上看起' }).toBe(0)
+})
+
+test('消费税小算盘：只算不记，点税率换第二档', async ({ page }) => {
+  await login(page)
+  const headers = await authHeaders(page)
+  const newest = async () => (await (await page.request.get('/api/entries?limit=1', { headers })).json())[0].id
+  const before = await newest()
+  await page.locator('input.amount').fill('1000')
+
+  const tax = page.locator('.tax')
+  await expect(tax.locator('.out')).toHaveText('—')
+  await tax.getByLabel('消费税', { exact: true }).fill('398')
+  await expect(tax.locator('.rate')).toHaveText('× 108%')
+  await expect(tax.locator('.out'), '398 × 1.08 = 429.84，零头舍去').toHaveText('¥429')
+  await tax.locator('.rate').click()
+  await expect(tax.locator('.rate')).toHaveText('× 110%')
+  await expect(tax.locator('.out'), '398 × 1.1 = 437.8').toHaveText('¥437')
+  await tax.locator('.rate').click()
+  await expect(tax.locator('.out')).toHaveText('¥429')
+
+  await expect(page.locator('input.amount'), '不许碰金额框').toHaveValue('1,000')
+  expect(await newest(), '算一下不是记一笔').toBe(before)
+  await expectNoHorizontalScroll(page)
+})
+
+test('改旧账改到一半离开会问；没改过就直接走', async ({ page }) => {
+  await login(page)
+  const headers = await authHeaders(page)
+  const made = await postExpense(page, '日用', 2_000, 'E2E改一半')
+  await page.goto('/')
+  await page.getByRole('tab', { name: '流水' }).click()
+  const row = page.locator('.entry-row').filter({ hasText: 'E2E改一半' })
+  const dialog = page.locator('.q-dialog')
+
+  // 没改过：一声不问
+  await row.click()
+  await expect(page.locator('input.amount')).toHaveValue('2,000')
+  await page.getByRole('button', { name: '返回' }).click()
+  await expect(row).toBeVisible()
+  await expect(dialog).toHaveCount(0)
+
+  // 改了金额再返回：问一句，继续改就还在这一页、填的还在
+  await row.click()
+  await expect(page.locator('input.amount')).toHaveValue('2,000')
+  await page.locator('input.amount').fill('2500')
+  await page.getByRole('button', { name: '返回' }).click()
+  await expect(dialog).toContainText('改动还没保存')
+  await dialog.getByRole('button', { name: '继续改' }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page).toHaveURL(/\/entry\/\d+/)
+  await expect(page.locator('input.amount')).toHaveValue('2,500')
+
+  // 点底栏离开也一样；放弃了就真走，库里一个字没动
+  await page.getByRole('tab', { name: '账单' }).click()
+  await dialog.getByRole('button', { name: '放弃' }).click()
+  await expect(page).toHaveURL(/\/bill$/)
+  const now = await (await page.request.get(`/api/entries/${made.id}`, { headers })).json()
+  expect(now.amount_jpy).toBe(2_000)
+})
+
+test('记一笔填到一半去看账单，回来还在；记完就没了', async ({ page }) => {
+  await login(page)
+  await page.locator('input.amount').fill('3600')
+  await page.getByPlaceholder('备注（选填）').fill('E2E填一半')
+  await page.getByRole('button', { name: '日用' }).click()
+  await setWeight(page, 2, 0)
+
+  const away = async () => {
+    await page.getByRole('tab', { name: '账单' }).click()
+    await expect(page.locator('.head')).toBeVisible()
+    await page.getByRole('tab', { name: '记一笔' }).click()
+    await expect(page.locator('input.amount')).toBeVisible()
+  }
+  await away()
+  await expect(page.locator('.restored')).toContainText('接着刚才没记完的这笔')
+  await expect(page.locator('input.amount')).toHaveValue('3,600')
+  await expect(page.getByPlaceholder('备注（选填）')).toHaveValue('E2E填一半')
+  await expect(page.locator('.cat.on')).toContainText('日用')
+  await expect(page.locator('.wheel').nth(2), '调过的比例也得在').toHaveAttribute('aria-valuenow', '0')
+
+  await page.getByRole('button', { name: '记入账' }).click()
+  await expect(page.locator('.q-notification')).toContainText('已记下')
+  await away()
+  await expect(page.locator('input.amount')).toHaveValue('')
+  await expect(page.locator('.restored')).toHaveCount(0)
+})
+
+test('慢网：还在存的时候切走再回来，表单是空的，账上只有一笔', async ({ page }) => {
+  await login(page)
+  let posts = 0
+  await page.route('**/api/entries', async (route) => {
+    if (route.request().method() === 'POST') {
+      posts++
+      await new Promise((r) => setTimeout(r, 1_500))
+    }
+    await route.continue()
+  })
+  await page.locator('input.amount').fill('4700')
+  await page.getByPlaceholder('备注（选填）').fill('E2E慢网')
+  await page.getByRole('button', { name: '日用' }).click()
+  await page.getByRole('button', { name: '记入账' }).click()
+
+  await page.getByRole('tab', { name: '账单' }).click()
+  await expect(page.locator('.head')).toBeVisible()
+  await page.getByRole('tab', { name: '记一笔' }).click()
+  // 还没落地就已经回来了：摆回来的话，再点一次就是两笔
+  await expect(page.locator('input.amount')).toHaveValue('')
+  await expect(page.locator('.restored')).toHaveCount(0)
+  await expect(page.locator('.q-notification')).toContainText('已记下')
+  await expect(page.locator('input.amount')).toHaveValue('')
+
+  const token = await page.evaluate(() => localStorage.getItem('nagaya.token'))
+  const rows = await (
+    await page.request.get('/api/entries?limit=50', { headers: { Authorization: `Bearer ${token}` } })
+  ).json()
+  expect(rows.filter((e: { title: string }) => e.title === 'E2E慢网')).toHaveLength(1)
+  expect(posts).toBe(1)
+})
+
+test('慢网：等的时候去「收入」看一眼、点了别的分类，记上了照样清空，不会再记一笔', async ({ page }) => {
+  await login(page)
+  await page.route('**/api/entries', async (route) => {
+    if (route.request().method() === 'POST') await new Promise((r) => setTimeout(r, 1_500))
+    await route.continue()
+  })
+  await page.locator('input.amount').fill('4800')
+  await page.getByPlaceholder('备注（选填）').fill('E2E慢网切类型')
+  await page.getByRole('button', { name: '日用' }).click()
+  await page.getByRole('button', { name: '记入账' }).click()
+  await page.getByRole('button', { name: '收入', exact: true }).click()
+  await page.getByRole('button', { name: '支出', exact: true }).click()
+  await page.getByRole('button', { name: '其他' }).click()
+
+  await expect(page.locator('.q-notification')).toContainText('已记下')
+  await expect(page.locator('input.amount'), '还摆着的话，再点一次就是两笔').toHaveValue('')
+  await expect(page.getByPlaceholder('备注（选填）')).toHaveValue('')
+  await expect(page.locator('.cat.on'), '等的时候点的分类留着').toContainText('其他')
+})
+
+test('慢网：等回音时已经打好下一笔，切走再回来，下一笔还在', async ({ page }) => {
+  await login(page)
+  await page.route('**/api/entries', async (route) => {
+    if (route.request().method() === 'POST') await new Promise((r) => setTimeout(r, 1_500))
+    await route.continue()
+  })
+  await page.locator('input.amount').fill('701')
+  await page.getByPlaceholder('备注（选填）').fill('E2E连记甲')
+  await page.getByRole('button', { name: '日用' }).click()
+  await page.getByRole('button', { name: '记入账' }).click()
+  await page.locator('input.amount').fill('901')
+  await page.getByPlaceholder('备注（选填）').fill('E2E连记乙')
+
+  await page.getByRole('tab', { name: '账单' }).click()
+  await expect(page.locator('.q-notification')).toContainText('E2E连记甲')
+  await page.getByRole('tab', { name: '记一笔' }).click()
+  await expect(page.locator('input.amount')).toHaveValue('901')
+  await expect(page.getByPlaceholder('备注（选填）')).toHaveValue('E2E连记乙')
+  await page.unroute('**/api/entries')
+  await page.getByRole('button', { name: '记入账' }).click()
+  await expect(page.locator('.q-notification').filter({ hasText: 'E2E连记乙' })).toBeVisible()
+  const rows = await (await page.request.get('/api/entries?limit=50', { headers: await authHeaders(page) })).json()
+  expect(rows.map((e: { title: string }) => e.title).filter((x: string) => x.startsWith('E2E连记')).sort())
+    .toEqual(['E2E连记乙', 'E2E连记甲'])
+})
+
+test('慢网：等回音时切到「收入」打下一笔、调好分摊，上一笔记上了也不许把它冲回均分', async ({ page }) => {
+  await login(page)
+  await page.route('**/api/entries', async (route) => {
+    if (route.request().method() === 'POST') await new Promise((r) => setTimeout(r, 2_500))
+    await route.continue()
+  })
+  await page.locator('input.amount').fill('702')
+  await page.getByPlaceholder('备注（选填）').fill('E2E分摊甲')
+  await page.getByRole('button', { name: '日用' }).click()
+  await page.getByRole('button', { name: '记入账' }).click()
+  await page.getByRole('button', { name: '收入', exact: true }).click()
+  await page.locator('input.amount').fill('802')
+  await page.getByPlaceholder('备注（选填）').fill('E2E分摊乙')
+  await setWeight(page, 2, 0)
+  const row = page.locator('.member-row').nth(2)
+  await expect(row).toContainText('不参与')
+
+  await expect(page.locator('.q-notification')).toContainText('E2E分摊甲')
+  await expect(page.locator('input.amount')).toHaveValue('802')
+  await expect(row, '悄悄变回均分').toContainText('不参与')
+})
+
+test('比例拨成 0、又填了调整额的人：屏上写他要出多少，存下去也是多少', async ({ page }) => {
+  await login(page)
+  await page.locator('input.amount').fill('3000')
+  await page.getByPlaceholder('备注（选填）').fill('E2E零比例')
+  await page.getByRole('button', { name: '日用' }).click()
+  await setWeight(page, 1, 0)
+  const row = page.locator('.member-row').nth(1)
+  await expect(row).toContainText('不参与')
+  await row.locator('input').fill('500')
+  await row.locator('input').blur()
+  await expect(row).not.toContainText('不参与')
+  await expect(row).toContainText('500')
+
+  await page.getByRole('button', { name: '记入账' }).click()
+  await expect(page.locator('.q-notification')).toContainText('已记下')
+  const token = await page.evaluate(() => localStorage.getItem('nagaya.token'))
+  const [saved] = await (
+    await page.request.get('/api/entries?limit=1', { headers: { Authorization: `Bearer ${token}` } })
+  ).json()
+  expect(saved.title).toBe('E2E零比例')
+  expect(Object.values(saved.shares as Record<string, number>).sort((a, b) => a - b)).toEqual([500, 1_250, 1_250])
+})
+
+test('固定费：金额刚填完、还在存的时候就点「谁付的」，记在点的那个人名下', async ({ page }) => {
+  await login(page)
+  const headers = await authHeaders(page)
+  const cats = async () => (await (await page.request.get('/api/categories', { headers })).json()) as
+    { id: number; name: string; default_payer_id: number | null }[]
+  const water = (await cats()).find((c) => c.name === '水费')!
+  const drafts = async () =>
+    ((await (await page.request.get('/api/entries?unbilled_only=true&limit=100', { headers })).json()) as
+      { id: number; category_id: number; payer_id: number; amount_jpy: number }[]).filter((e) => e.category_id === water.id)
+  for (const e of await drafts()) await page.request.delete(`/api/entries/${e.id}`, { headers })
+  await page.route('**/api/entries', async (route) => {
+    if (route.request().method() === 'POST') await new Promise((r) => setTimeout(r, 1_000))
+    await route.continue()
+  })
+  try {
+    await page.goto('/bill')
+    const row = page.locator('.q-expansion-item').filter({ hasText: '水费' })
+    await row.locator('.name-line').click()
+    await row.locator('.amount-input').fill('4000')
+    // 点头像那一下框先失焦、金额先发出去：换人要等它落地再改同一笔，不能只改了以后的默认
+    await row.getByRole('button', { name: 'Kan', exact: true }).click()
+    await expect.poll(async () => (await drafts()).map((e) => [e.amount_jpy, e.payer_id])).toEqual([[4_000, 2]])
+    expect((await cats()).find((c) => c.id === water.id)!.default_payer_id).toBe(2)
+  } finally {
+    for (const e of await drafts()) await page.request.delete(`/api/entries/${e.id}`, { headers })
+    await page.request.patch(`/api/categories/${water.id}`, { headers, data: { default_payer_id: water.default_payer_id } })
+  }
+})
+
+test('慢网填固定费：排着队的、切走又马上切回来的，每一项都只记一笔', async ({ page }) => {
+  await login(page)
+  const headers = await authHeaders(page)
+  const cats = (await (await page.request.get('/api/categories', { headers })).json()) as { id: number; name: string }[]
+  const idOf = (name: string) => cats.find((c) => c.name === name)!.id
+  const [wifi, water, gas] = [idOf('网费'), idOf('水费'), idOf('燃气')]
+  const drafts = async (id: number) =>
+    ((await (await page.request.get('/api/entries?unbilled_only=true&limit=100', { headers })).json()) as
+      { id: number; category_id: number; amount_jpy: number }[]).filter((e) => e.category_id === id)
+  const wipe = async () => {
+    for (const id of [wifi, water, gas]) {
+      for (const e of await drafts(id)) await page.request.delete(`/api/entries/${e.id}`, { headers })
+    }
+  }
+  await wipe()
+  const net = await postExpense(page, '网费', 5_600, 'E2E网费')
+  const slow = async (route: import('@playwright/test').Route) => {
+    if (route.request().method() !== 'GET') await new Promise((r) => setTimeout(r, 1_200))
+    await route.continue()
+  }
+  await page.route(/\/api\/entries(\/\d+)?(\?|$)/, slow)
+  try {
+    await page.goto('/bill')
+    const row = (name: string) => page.locator('.q-expansion-item').filter({ hasText: name })
+    await expect(row('网费').locator('.amount-input')).toHaveValue('5,600')
+    const fill = async (name: string, amount: string) => {
+      await row(name).locator('.amount-input').fill(amount)
+      await row(name).locator('.amount-input').blur()
+    }
+    const leave = async () => {
+      await page.getByRole('tab', { name: '记一笔' }).click()
+      await expect(page.locator('input.amount')).toBeVisible()
+    }
+    // 网费室友刚改过：我这边存它撞上版本、整块重取，排在后面的水费那一行跟着换成新的。
+    // 存完得落在屏上那一行上，不然它还像没存过，离开时又记一笔
+    await page.request.patch(`/api/entries/${net.id}?version=${net.version}`, { headers, data: { amount_jpy: 5_800 } })
+    await fill('网费', '5800')
+    await fill('水费', '4000')
+    await expect.poll(async () => (await drafts(water)).length).toBe(1)
+    await expect(page.locator('.save-state'), '还说保存中，离开时就会再记一笔').toContainText('改完自动保存')
+    await leave()
+    await page.waitForTimeout(2_000)
+    expect((await drafts(water)).map((e) => e.amount_jpy)).toEqual([4_000])
+
+    // 填完就切走、又马上切回来：还没落地，框是空的，这会儿再填就是两笔，所以先不让填
+    await page.getByRole('tab', { name: '账单' }).click()
+    await fill('燃气', '3000')
+    await leave()
+    await page.getByRole('tab', { name: '账单' }).click()
+    const locked = page.locator('.q-list.locked')
+    await expect(locked).toHaveAttribute('inert', '')
+    await expect(page.locator('.save-state')).toContainText('保存中')
+    await expect(locked).toHaveCount(0, { timeout: 10_000 })
+    await expect(row('燃气').locator('.amount-input')).toHaveValue('3,000')
+    await leave()
+    await page.waitForTimeout(2_000)
+    expect((await drafts(gas)).map((e) => e.amount_jpy)).toEqual([3_000])
+  } finally {
+    await wipe()
+  }
+})
+
+test('固定费：记上了但回话丢了、又断着网，不许再填一遍；网回来自己换成记上的那笔', async ({ page }) => {
+  await login(page)
+  const headers = await authHeaders(page)
+  const wifi = ((await (await page.request.get('/api/categories', { headers })).json()) as { id: number; name: string }[])
+    .find((c) => c.name === '网费')!
+  const drafts = async () =>
+    ((await (await page.request.get('/api/entries?unbilled_only=true&limit=100', { headers })).json()) as
+      { id: number; category_id: number; amount_jpy: number }[]).filter((e) => e.category_id === wifi.id)
+  for (const e of await drafts()) await page.request.delete(`/api/entries/${e.id}`, { headers })
+  await page.goto('/bill')
+  const box = page.locator('.q-expansion-item').filter({ hasText: '网费' }).locator('.amount-input')
+  await expect(box).toHaveValue('')
+  await page.waitForLoadState('networkidle')
+  let down = false
+  await page.route('**/api/**', async (route) => {
+    const post = route.request().method() === 'POST' && route.request().url().endsWith('/api/entries')
+    // 头一发到了服务器、回话没回来；从这一刻起断网
+    if (post && !down) {
+      down = true
+      await route.fetch()
+    }
+    await (down ? route.abort() : route.continue())
+  })
+  try {
+    await box.fill('8000')
+    await page.getByRole('tab', { name: '记一笔' }).click()
+    await expect(page.locator('input.amount')).toBeVisible()
+    await page.getByRole('tab', { name: '账单' }).click()
+    const locked = page.locator('.q-list.locked')
+    await expect(page.locator('.load-error')).toContainText('没取到最新的数')
+    await expect(locked).toHaveAttribute('inert', '')
+    const left = page.locator('.q-notification').filter({ hasText: '网费 ¥8,000' }).filter({ hasText: '没存上' })
+    await expect(left).toBeVisible()
+
+    await page.unroute('**/api/**')
+    await page.locator('.load-error').getByRole('button', { name: '重试' }).click()
+    await expect(locked).toHaveCount(0)
+    await expect(box).toHaveValue('8,000')
+    await expect(left, '其实记上了，那句「没存上」得收走').toHaveCount(0)
+    expect((await drafts()).map((e) => e.amount_jpy)).toEqual([8_000])
+  } finally {
+    await page.unroute('**/api/**')
+    for (const e of await drafts()) await page.request.delete(`/api/entries/${e.id}`, { headers })
+  }
+})
+
+test('固定费：回话丢了就在原地改个数，还是一笔；没存上时离开，出账框不许自己弹出来', async ({ page }) => {
+  await login(page)
+  const headers = await authHeaders(page)
+  const wifi = ((await (await page.request.get('/api/categories', { headers })).json()) as { id: number; name: string }[])
+    .find((c) => c.name === '网费')!
+  const drafts = async () =>
+    ((await (await page.request.get('/api/entries?unbilled_only=true&limit=100', { headers })).json()) as
+      { id: number; category_id: number; amount_jpy: number }[]).filter((e) => e.category_id === wifi.id)
+  const wipe = async () => {
+    for (const e of await drafts()) await page.request.delete(`/api/entries/${e.id}`, { headers })
+  }
+  await wipe()
+  await page.goto('/bill')
+  const box = page.locator('.q-expansion-item').filter({ hasText: '网费' }).locator('.amount-input')
+  await expect(box).toHaveValue('')
+  try {
+    // 头一发到了服务器、回话没回来
+    await page.route('**/api/entries', async (route) => {
+      await route.fetch()
+      await route.abort()
+    }, { times: 1 })
+    await box.fill('4000')
+    await box.blur()
+    await expect(page.locator('.save-state')).toContainText('没存上')
+    await box.fill('4500')
+    await box.blur()
+    // 其实记上过 4,000：问用哪个，不是闷头再记一笔
+    await page.locator('.q-dialog').or(page.locator('.conflict-line')).first().waitFor()
+    if (!(await page.locator('.q-dialog').count())) await page.locator('.conflict-line').click()
+    await page.locator('.q-dialog').getByRole('button', { name: '用我这边的' }).click()
+    await expect(page.locator('.save-state')).toContainText('改完自动保存')
+    expect((await drafts()).map((e) => e.amount_jpy)).toEqual([4_500])
+
+    // 改数没存上、按着出账就走开：框不许盖到别的页上
+    await page.route(/\/api\/entries\/\d+/, async (route) => {
+      await new Promise((r) => setTimeout(r, 1_200))
+      await route.abort()
+    })
+    await box.fill('4600')
+    await page.locator('.actions').getByRole('button', { name: '出账单' }).click()
+    await page.getByRole('tab', { name: '记一笔' }).click()
+    await expect(page.locator('.q-notification').filter({ hasText: '网费 ¥4,600' })).toBeVisible({ timeout: 10_000 })
+    await page.waitForTimeout(1_000)
+    await expect(page.locator('.q-dialog')).toHaveCount(0)
+  } finally {
+    await page.unrouteAll()
+    await wipe()
+  }
+})
+
+test('固定费已经填好又点「照上期」：说清从多少变成多少，能撤销回原来的数', async ({ page }) => {
+  await login(page)
+  const headers = await authHeaders(page)
+  const rent = ((await (await page.request.get('/api/categories', { headers })).json()) as { id: number; name: string }[])
+    .find((c) => c.name === '房租')!
+  const drafts = async () =>
+    ((await (await page.request.get('/api/entries?unbilled_only=true&limit=100', { headers })).json()) as
+      { id: number; category_id: number; amount_jpy: number }[]).filter((e) => e.category_id === rent.id)
+  for (const e of await drafts()) await page.request.delete(`/api/entries/${e.id}`, { headers })
+  await page.request.patch(`/api/categories/${rent.id}`, { headers, data: { same_as_last: true } })
+  try {
+    await postExpense(page, '房租', 118_000, 'E2E房租')
+    await page.goto('/bill')
+    const row = page.locator('.q-expansion-item').filter({ hasText: '房租' })
+    await row.locator('.name-line').click()
+    await row.locator('.carry-chip').click()
+    const toast = page.locator('.q-notification').filter({ hasText: '¥118,000 →' })
+    await expect(toast).toBeVisible()
+    await expect.poll(async () => (await drafts())[0]?.amount_jpy).not.toBe(118_000)
+    await toast.getByRole('button', { name: '撤销' }).click()
+    await expect(row.locator('.amount-input')).toHaveValue('118,000')
+    await expect.poll(async () => (await drafts())[0]?.amount_jpy).toBe(118_000)
+  } finally {
+    await page.request.patch(`/api/categories/${rent.id}`, { headers, data: { same_as_last: false } })
+  }
+})
+
+test('固定费清空金额＝删掉那笔：给撤销，撤销后原样回来', async ({ page }) => {
+  await login(page)
+  const headers = await authHeaders(page)
+  const wifi = (await (await page.request.get('/api/categories', { headers })).json())
+    .find((c: { name: string }) => c.name === '网费')
+  const drafts = async () =>
+    (await (await page.request.get('/api/entries?unbilled_only=true&limit=100', { headers })).json())
+      .filter((e: { category_id: number }) => e.category_id === wifi.id)
+  // 自己造那一笔，而且处处和默认不一样：不均分、不是默认垫付人、日期不是今天 —— 撤销丢了哪样都看得出来
+  for (const e of await drafts()) await page.request.delete(`/api/entries/${e.id}`, { headers })
+  const made = await (await page.request.post('/api/entries', {
+    headers,
+    data: {
+      kind: 'expense', date: '2026-09-21', amount_jpy: 5_600, payer_id: 2, category_id: wifi.id, title: 'E2E网费',
+      rule: { mode: 'ratio', weights: { 1: 2, 2: 1, 3: 1 } },
+    },
+  })).json()
+
+  await page.goto('/bill')
+  const box = page.locator('.q-expansion-item').filter({ hasText: '网费' }).locator('.amount-input')
+  await expect(box).toHaveValue('5,600')
+  await box.fill('')
+  await box.blur()
+  const toast = page.locator('.q-notification').filter({ hasText: '已删掉' })
+  await expect(toast).toContainText('网费 ¥5,600')
+  expect(await drafts(), '清空就是删掉').toEqual([])
+
+  await toast.getByRole('button', { name: '撤销' }).click()
+  await expect(box).toHaveValue('5,600')
+  const back = await drafts()
+  expect(back).toHaveLength(1)
+  const { id, amount_jpy, payer_id, date, title, shares } = back[0]
+  expect({ id, amount_jpy, payer_id, date, title, shares }).toEqual({
+    id: made.id, amount_jpy: 5_600, payer_id: 2, date: '2026-09-21', title: 'E2E网费', shares: made.shares,
+  })
+})
+
+test('待核对点「没问题」：全屋都不再提醒，撤销了又回来', async ({ page, browser }) => {
+  await login(page)
+  await postExpense(page, '日用', 1_357, 'E2E记重')
+  await postExpense(page, '日用', 1_357, 'E2E记重')
+
+  // 另一个人在自己手机上也看得见
+  const other = await browser.newContext()
+  try {
+    const kan = await other.newPage()
+    await login(kan, 'kan')
+    const itemOn = (p: typeof page) => p.locator('.review-item').filter({ hasText: 'E2E记重' })
+    // 等账单真画出来再数，不然「没有」只是还没加载
+    const open = async (p: typeof page) => {
+      await p.goto('/bill')
+      await expect(p.locator('.per-member .member-row')).toHaveCount(3)
+      await expect(p.locator('.others .cat-row').first()).toBeVisible()
+    }
+    await open(kan)
+    await expect(itemOn(kan)).toHaveCount(1)
+
+    await open(page)
+    await itemOn(page).getByRole('button', { name: '没问题' }).click()
+    const toast = page.locator('.q-notification').filter({ hasText: '不再提醒' })
+    await expect(toast).toBeVisible()
+    await expect(itemOn(page)).toHaveCount(0)
+    await open(kan)
+    await expect(itemOn(kan), '一个人看过就够了').toHaveCount(0)
+
+    await toast.getByRole('button', { name: '撤销' }).click()
+    await expect(itemOn(page)).toHaveCount(1)
+    await open(kan)
+    await expect(itemOn(kan)).toHaveCount(1)
+  } finally {
+    await other.close()
+  }
+})
+
+test('流水：搜索和筛选叠着用，点进一笔再返回两样都还在', async ({ page }) => {
+  await login(page)
+  await postExpense(page, '伙食', 1_100, 'E2E叠加甲')
+  await postExpense(page, '日用', 1_200, 'E2E叠加乙')
+  await page.goto('/entries')
+  const rows = page.locator('.entry-row')
+  const search = page.getByLabel('搜备注、金额、谁付的')
+
+  await search.fill('e2e叠加')
+  await expect(rows).toHaveCount(2)
+  await page.locator('.chip').nth(1).click()
+  await page.locator('.q-menu .q-item').filter({ hasText: '伙食' }).click()
+  await expect(rows).toHaveCount(1)
+  await expect(rows).toContainText('E2E叠加甲')
+  await expect(page.locator('.sum-line')).toContainText('¥1,100')
+
+  await rows.click()
+  await expect(page.getByText('改这一笔')).toBeVisible()
+  await page.getByRole('button', { name: '返回' }).click()
+  await expect(page.locator('.chip.on')).toContainText('伙食')
+  await expect(search).toHaveValue('e2e叠加')
+  await expect(rows).toHaveCount(1)
+
+  // 清掉筛选，搜索词还管着；再清掉搜索，才是全部
+  await page.locator('.filter-bar .clear').click()
+  await expect(rows).toHaveCount(2)
+  await page.getByRole('button', { name: '清空搜索' }).click()
+  await expect.poll(() => rows.count()).toBeGreaterThan(10)
+})
+
+test('备忘：别人改了、删了同一条，我写的都不会没声响地没了', async ({ page }) => {
+  await login(page)
+  const headers = await authHeaders(page)
+  const memos = async () =>
+    ((await (await page.request.get('/api/memos', { headers })).json()) as { id: number; title: string; body: string }[])
+      .filter((m) => m.title === 'E2E房东电话')
+  const made = await (await page.request.post('/api/memos', { headers, data: { title: 'E2E房东电话', body: '03' } })).json()
+  await page.getByRole('button', { name: '备忘', exact: true }).click()
+  const note = page.locator('.memo-row[data-title="E2E房东电话"] textarea')
+  await expect(note).toHaveValue('03')
+
+  // 屏上还是老的，室友这会儿改了：不盖，两份摆出来
+  await page.request.patch(`/api/memos/${made.id}`, { headers, data: { body: '080' } })
+  await note.fill('03 晚上打')
+  await note.blur()
+  const clash = page.locator('.clash')
+  await expect(clash).toContainText('080')
+  expect((await memos())[0]!.body).toBe('080')
+  // 点进框里把两份合起来，再点「用我写的」：一下就得存上
+  await note.fill('03 晚上打，或 080')
+  await clash.getByRole('button', { name: '用我写的' }).tap()
+  await expect.poll(async () => (await memos())[0]!.body).toBe('03 晚上打，或 080')
+  await expect(clash).toHaveCount(0)
+
+  // 室友把它删了：写的字交还给我，要的话另加一条
+  await note.fill('只有周末在')
+  await page.request.delete(`/api/memos/${made.id}`, { headers })
+  await note.blur()
+  const toast = page.locator('.q-notification').filter({ hasText: '被别人删掉了' })
+  await expect(toast).toContainText('只有周末在')
+  await toast.getByRole('button', { name: '另加一条' }).click()
+  await expect.poll(async () => (await memos()).map((m) => m.body)).toEqual(['只有周末在'])
+  await expect(note).toHaveValue('只有周末在')
 })

@@ -27,21 +27,6 @@ export function awaySeed(
   }
 }
 
-/**
- * 「XX 离家中，这一类默认不算 TA」该列谁：**真被 awaySeed 从非 0 剔成 0 的那几个**。
- * 按人数判「是不是全员离家」不够 —— 定额规则、剔完剩下的人权重全 0 时 awaySeed 原样返回（没剔人），
- * 规则里本来就是 0 的人也谈不上「被剔」。提示和预览说的必须是同一件事
- */
-export function awayDropped(
-  seed: Record<string, unknown> | null,
-  keys: string[],
-  away: string[],
-): string[] {
-  if (awaySeed(seed, keys, away) === seed) return []
-  const before = seedToRatio(seed, keys).weights
-  return away.filter((k) => (before[k] ?? 0) !== 0)
-}
-
 /** 分摊面板此刻从哪儿起步：起步规则的 JSON，和离家规则默认剔的人（null ＝ 离家规则不管这一笔） */
 export interface SeedState {
   rule: string
@@ -68,20 +53,19 @@ export function seedResets(prev: SeedState, next: SeedState, touched: boolean): 
 /**
  * 新记一笔时发上去的分摊规则（D42「屏幕上的和存进去的一样」）。
  *
- * - shown：点保存那一刻、补兜底分类之前，人亲手改过的规则（没动过是 null）。补兜底分类会让
- *   分摊面板按新分类重来，人改过的那份不能被它吞掉
- * - 没动过、离家规则管着这一笔：把屏幕上正在显示的预览（已按本机看到的离家状态剔过人）冻结下来发。
- *   发 null 的话后端按**请求到达那一刻**的离家状态重算 —— 离线草稿隔几天补交、本机 meta 旧，
- *   存下去的就和屏幕上的两样，还一声不吭
- * - 其余照旧发 null，交给后端按分类默认继承（定额分类的形状不变）
+ * - 人调过：发调过的那份（`edited`）
+ * - 没动过、但 `freeze`：把屏幕上正在显示的预览冻结下来发。两种时候要冻：
+ *   离家规则管着这一笔 —— 发 null 的话后端按**请求到达那一刻**的离家状态重算，离线草稿隔几天
+ *   补交、本机 meta 旧，存下去的就和屏幕上的两样；没选分类、保存时才挂上兜底分类，而那一类
+ *   自己有分法（或者正是离家那一类）—— 人看着的是默认分法，后端会换成那一类的
+ * - 其余发 null，交给后端按分类默认继承（定额分类的形状不变）
  */
 export function newEntryRule(
   kind: string,
-  awayApplies: boolean,
-  shown: Record<string, unknown> | null,
-  current: Record<string, unknown> | null,
+  freeze: boolean,
+  edited: Record<string, unknown> | null,
   preview: Record<string, unknown> | null,
 ): Record<string, unknown> | null {
   if (kind === 'settlement') return null
-  return shown ?? current ?? (awayApplies ? preview : null)
+  return edited ?? (freeze ? preview : null)
 }

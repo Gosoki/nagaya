@@ -1,181 +1,353 @@
-<!-- 账目列表：按日期分组。点一条进去改。
+<!-- 流水：按天分组，点一条进去改。搜索框在顶栏（EntriesSearch）。
      **没有左滑删除**：整屏都是可拨的行，拨一下就删掉一笔钱太容易误触；
      而且横向手势在账单那几页是用来翻页的，两处含义不一致更糟。
      要删就点进那一笔，编辑页上有删除按钮（带确认）。 -->
 <template>
-  <q-page class="q-pb-xl">
-    <SettingsPanel v-if="nav.entriesTab === 'settings'" />
-    <template v-else>
+  <q-page>
     <!-- 筛选条吸顶：列表很长，翻到一半想换个筛法不该先滚回去 -->
-    <div class="filter-bar row items-center no-wrap q-gutter-xs q-px-md q-py-sm">
-      <button v-for="f in filters" :key="f.key" class="chip" :class="{ on: f.value !== null }">
-        {{ f.label }}
-        <q-icon name="arrow_drop_down" size="18px" />
-        <q-menu auto-close>
-          <q-list style="min-width: 140px">
-            <q-item clickable @click="f.set(null)">
-              <q-item-section>{{ t('filter.all') }}</q-item-section>
-            </q-item>
-            <q-item v-for="o in f.options" :key="String(o.value)" clickable @click="f.set(o.value)">
-              <q-item-section>{{ o.label }}</q-item-section>
-            </q-item>
-          </q-list>
-        </q-menu>
-      </button>
-      <!-- 范围：从账单 / 固定费面板点进来时带着的「本期未出账」「某张账单」。
-           **必须摆在筛选条上、清得掉**：不摆出来的话人会以为这就是全部账目 -->
-      <button v-if="fScope !== null" class="chip on scope" type="button" @click="fScope = null">
-        {{ scopeLabel }}
-        <q-icon name="close" size="16px" />
-      </button>
-      <q-space />
+    <div class="filter-bar">
+      <div class="chips">
+        <!-- 范围：从账单 / 固定费面板点进来时带着的「本期未出账」「某张账单」。
+             **必须摆在筛选条上、清得掉**：不摆出来的话人会以为这就是全部账目。
+             放第一个：窄屏上排在后面会被挤到屏幕外 -->
+        <button v-if="filter.scope !== null" class="chip on scope" type="button" @click="setFilter({ scope: null })">
+          {{ scopeLabel }}
+          <q-icon name="close" size="16px" />
+        </button>
+        <button v-for="c in chips" :key="c.key" class="chip" :class="{ on: c.value !== null }" type="button">
+          {{ c.label }}
+          <q-icon name="arrow_drop_down" size="18px" />
+          <q-menu auto-close>
+            <q-list class="options">
+              <q-item v-for="o in c.options" :key="String(o.value)" clickable @click="c.set(o.value)">
+                <q-item-section>{{ o.label }}</q-item-section>
+                <q-item-section v-if="o.value === c.value" side><q-icon name="check" size="18px" color="primary" /></q-item-section>
+              </q-item>
+            </q-list>
+          </q-menu>
+        </button>
+      </div>
       <!-- 筛完不给合计等于只筛了一半：「伙食这三个月花了多少」才是要问的。
            但一次只拉得到最近 500 笔，更早的没在手里 —— 那就把话说明白，
            绝不能让人以为这个合计是全部 -->
-      <div v-if="anyFilter" class="text-caption text-grey-7 no-wrap">
-        {{ t('filter.sum') }} {{ formatYen(filteredTotal) }}
-        <span v-if="ledger.truncated" class="text-warning">{{ t('filter.partial') }}</span>
+      <div v-if="narrowed && visible.length" class="sum-line">
+        <div class="num">
+          <span v-if="partial" class="text-warning">{{ t('filter.partial') }}&ensp;</span>{{ sumLine }}
+        </div>
+        <button v-if="filtered" class="clear" type="button" @click="setFilter(NO_FILTER)">{{ t('filter.clear') }}</button>
       </div>
-      <q-btn
-        v-if="anyFilter"
-        dense flat round size="sm" icon="close" color="grey-7"
-        :aria-label="t('filter.clear')"
-        @click="clearFilters"
-      />
     </div>
 
     <q-pull-to-refresh @refresh="onRefresh">
-      <div v-if="!visible.length" class="text-center text-grey-6 q-mt-xl">
-        {{ anyFilter ? t('filter.empty') : t('balance.empty') }}
-      </div>
-
-      <template v-for="group in grouped" :key="group.date">
-        <div class="date-head">{{ group.date }}</div>
-        <!-- 一天一张卡片：那天出过的账单（如果有）在上，流水在下 -->
-        <div class="card day-card">
-
-        <!-- 那天出过的账单：在流水里留个印子，点进去看每人该付多少 -->
-        <q-list v-if="!anyFilter && statementsOn(group.date).length" separator>
-          <q-item
-            v-for="st in statementsOn(group.date)"
-            :key="'st' + st.id"
-            clickable
-            class="statement-row"
-            @click="openStatement(st.id)"
-          >
-            <q-item-section avatar>
-              <q-avatar size="30px" color="primary" text-color="white">
-                <q-icon name="task_alt" size="16px" />
-              </q-avatar>
-            </q-item-section>
-            <q-item-section>
-              <q-item-label>{{ t('bill.statementItem') }} · {{ statementLabel(st) }}</q-item-label>
-              <q-item-label caption>{{ st.covers_from }} 〜 {{ st.covers_to }}</q-item-label>
-            </q-item-section>
-            <q-item-section side>
-              <q-icon name="chevron_right" color="grey-6" />
-            </q-item-section>
-          </q-item>
-        </q-list>
-
-        <q-list separator>
-          <!-- .entry-row 是 E2E 的锚点：数账目行时不能把「出了一次账单」那种行算进来 -->
-          <q-item v-for="e in group.items" :key="e.id" class="entry-row" clickable @click="openEntry(e)">
-              <q-item-section avatar>
-                <q-avatar size="30px" :style="{ background: colorOf(e) }" text-color="white">
-                  <q-icon :name="iconOf(e)" size="16px" />
-                </q-avatar>
-              </q-item-section>
-
-              <q-item-section>
-                <q-item-label>{{ labelOf(e) }}</q-item-label>
-                <q-item-label v-if="helpCaptionOf(e)" caption class="ellipsis help-caption">{{ helpCaptionOf(e) }}</q-item-label>
-                <q-item-label v-else caption class="ellipsis">
-                  {{ meta.byId[e.payer_id]?.display_name }}
-                  <span v-if="e.kind === 'settlement'"> → {{ meta.byId[e.to_member_id ?? 0]?.display_name }}</span>
-                  <span v-else> · {{ sharesText(e) }}</span>
-                </q-item-label>
-              </q-item-section>
-
-              <q-item-section side class="text-weight-medium num" :class="e.amount_jpy < 0 ? 'text-positive' : 'text-grey-9'">
-                {{ formatYen(e.amount_jpy) }}
-              </q-item-section>
-          </q-item>
-        </q-list>
+      <template v-if="!groups.length">
+        <!-- 取数中：照着真列表的样子摆两天 -->
+        <div v-if="loading" class="waiting">
+          <template v-for="n in [2, 3]" :key="n">
+            <div class="day-head"><q-skeleton type="text" width="72px" /></div>
+            <div class="card">
+              <div v-for="i in n" :key="i" class="line">
+                <q-skeleton type="circle" size="32px" />
+                <span class="main"><q-skeleton type="text" width="45%" /><q-skeleton type="text" width="30%" /></span>
+                <q-skeleton type="text" width="64px" />
+              </div>
+            </div>
+          </template>
+        </div>
+        <div v-else-if="failure" class="empty">
+          <q-icon name="cloud_off" size="36px" color="grey-5" />
+          <div>{{ failure }}</div>
+          <q-btn outline no-caps color="primary" class="retry" :label="t('common.retry')" @click="reload" />
+        </div>
+        <div v-else class="empty">
+          {{ !narrowed ? t('balance.empty') : partial ? t('filter.emptyPartial') : t('filter.empty') }}
+          <button v-if="filtered" class="clear" type="button" @click="setFilter(NO_FILTER)">{{ t('filter.clear') }}</button>
         </div>
       </template>
+
+      <template v-for="g in groups" :key="g.date">
+        <div v-if="g.month" class="month-bar num">
+          <span>{{ g.month.label }}</span>
+          <span>{{ g.month.sums }}</span>
+        </div>
+        <div class="day-head">
+          <span>{{ g.label }}</span>
+          <span class="num">{{ g.expense }}</span>
+        </div>
+        <!-- 一天一张卡片：那天出过的账单（如果有）在上，流水在下。
+             行是普通元素，不用 q-item：几百行时每行省下六七个组件，进页面和滚动都轻 -->
+        <div class="card">
+          <button v-for="st in g.statements" :key="`st${st.id}`" type="button" class="line statement-row" @click="openStatement(st.id)">
+            <span class="dot bg-primary"><q-icon name="task_alt" size="17px" /></span>
+            <span class="main">
+              <span class="title">{{ t('bill.statementItem') }}</span>
+              <span class="caption">{{ st.caption }}</span>
+            </span>
+            <q-icon name="chevron_right" size="20px" class="chevron" />
+          </button>
+          <!-- .entry-row 是 E2E 的锚点：数账目行时不能把「出了一次账单」那种行算进来 -->
+          <button v-for="r in g.rows" :key="r.entry.id" type="button" class="line entry-row" @click="openEntry(r.entry)">
+            <span class="dot" :style="{ background: r.color }"><q-icon :name="r.icon" size="17px" /></span>
+            <span class="main">
+              <span class="title">{{ r.title }}</span>
+              <span class="caption">{{ r.caption }}</span>
+            </span>
+            <span class="money num">
+              <span class="amount" :class="{ 'text-positive': r.entry.kind === 'income' }">{{ r.amount }}</span>
+              <span class="caption">{{ r.mine }}</span>
+            </span>
+          </button>
+        </div>
+      </template>
+      <div v-if="partial && groups.length" class="more">{{ t('filter.more') }}</div>
     </q-pull-to-refresh>
-    </template>
   </q-page>
 </template>
 
 <script setup lang="ts">
 import { useQuasar } from 'quasar'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 
 import { errorText } from 'src/api/client'
-import type { Entry, EntryKind, Statement } from 'src/api/types'
-import { jstDateOf } from 'src/date'
-import { formatYen } from 'src/i18n'
-import SettingsPanel from 'src/components/settings/SettingsPanel.vue'
+import type { Entry, Statement } from 'src/api/types'
 import { useEntryLook } from 'src/composables/entryLook'
+import { byDay, filterOf, matchesFilter, queryOf, searchMatcher, searchText, sumsOf, type EntryFilter } from 'src/core/entryList'
+import { dayLabel, jstDateOf, monthLabel, shortDate, todayJst } from 'src/date'
+import { formatYen, type Lang } from 'src/i18n'
+import { statementLabel } from 'src/statement'
+import { useAuth } from 'src/stores/auth'
 import { useBills } from 'src/stores/bills'
 import { useLedger } from 'src/stores/ledger'
 import { useMeta } from 'src/stores/meta'
-import { useNav } from 'src/stores/nav'
-import { statementLabel } from 'src/statement'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const $q = useQuasar()
+const auth = useAuth()
 const meta = useMeta()
 const ledger = useLedger()
 const bills = useBills()
-const nav = useNav()
-
-/**
- * 出过的账单，**跟着 store 走**。原来是 onMounted 里抄一份本地拷贝，只赋值一次：
- * 下拉刷新、切回前台都只更新了 store，室友出完账「出了一次账单」那一行要等页面
- * 重新挂载才出现。跟 store 走还顺带继承了它的「出账前发出去的旧列表不许写进来」
- */
-const statements = computed(() => bills.statements ?? [])
 const router = useRouter()
 const route = useRoute()
+const { categoryOf, helpedOf, colorOf, iconOf, labelOf, captionOf, amountOf } = useEntryLook()
 
-onMounted(() => {
-  // 带着 ?category= 进来的（固定费面板上「另有 N 笔」点进来）：直接筛好。
-  // 还可能带着范围（?unbilled=1 ＝ 本期未出账，?statement=7 ＝ 那一张账单上的）：
-  // 「另有 1 笔」要看的是本期那几笔，不是这个分类五年来的每一笔房租。
-  // **页签也要拨回流水**：这一屏显示哪块由 nav.entriesTab 决定，而它记在 sessionStorage 里 ——
-  // 只要这次会话去过「更多 → 设置」，这个链接就把人送到设置面板上，
-  // 一笔账都看不到。而固定费项目的增删改就在设置那一屏，停在 settings 是常态
-  const wanted = Number(route.query.category)
-  const st = Number(route.query.statement)
-  if (wanted) fCategory.value = wanted
-  if (route.query.unbilled === '1') fScope.value = 'unbilled'
-  else if (st) fScope.value = st
-  if (wanted || fScope.value !== null) nav.entriesTab = 'ledger'
-  // 和账单页共用同一份（同时只取一发）。断网进来取不到就算了：下拉刷新会自己报错
-  void bills.loadStatements().catch(() => {})
+/* ---------------------------------------------------------------- 筛选 */
+const NO_FILTER: EntryFilter = { kind: null, category: null, payer: null, scope: null }
+/**
+ * **筛选只写在地址里**，页面不另存一份：点进一笔再返回，筛选还在；从固定费面板带着
+ * ?category=&unbilled=1 进来，也走同一条路。
+ * 离开这一页时 route 先变、页面后卸载 —— 那一拍别照着别人的地址把整张列表重算一遍
+ */
+const filter = computed<EntryFilter>((old) => (route.name === 'entries' ? filterOf(route.query) : (old ?? NO_FILTER)))
+const setFilter = (patch: Partial<EntryFilter>) =>
+  void router.replace({ name: 'entries', query: queryOf({ ...filter.value, ...patch }) })
+
+const filtered = computed(() => Object.values(filter.value).some((v) => v !== null))
+const searching = computed(() => ledger.search.trim() !== '')
+const narrowed = computed(() => filtered.value || searching.value)
+
+// 换了筛法或搜索词，列表是另一张了，从头看起
+watch([filter, () => ledger.search], () => window.scrollTo(0, 0))
+
+/** 出过的账单跟着 store 走：室友刚出的那张，切回前台就看得见 */
+const statements = computed(() => bills.statements ?? [])
+const scopeLabel = computed(() => {
+  const s = filter.value.scope
+  if (s === 'unbilled') return t('filter.scopeUnbilled')
+  return t('filter.scopeStatement', { label: statementLabel(statements.value.find((x) => x.id === s)) || `#${s}` })
 })
 
+const chips = computed(() => {
+  const f = filter.value
+  const chip = <K extends 'kind' | 'category' | 'payer'>(
+    key: K,
+    name: string,
+    options: { value: EntryFilter[K]; label: string }[],
+    // 归档掉的分类、搬走的人不在选项里，但链接能带进来：名字照样要叫得出
+    label = options.find((o) => o.value === f[key])?.label,
+  ) => ({
+    key,
+    value: f[key],
+    label: f[key] === null ? name : (label ?? name),
+    options: [{ value: null, label: t('filter.all') }, ...options],
+    set: (v: unknown) => setFilter({ [key]: v }),
+  })
+  return [
+    chip('kind', t('filter.kind'), [
+      ...(['expense', 'income', 'settlement'] as const).map((k) => ({ value: k, label: t(`kind.${k}`) })),
+      { value: 'help', label: t('entry.helpBuy') },
+    ]),
+    chip(
+      'category',
+      t('filter.category'),
+      meta.categories.filter((c) => !c.archived).map((c) => ({ value: c.id, label: c.name })),
+      meta.categoryById[f.category ?? 0]?.name,
+    ),
+    chip(
+      'payer',
+      t('filter.payer'),
+      meta.activeMembersSelfFirst.map((m) => ({ value: m.id, label: m.display_name })),
+      meta.byId[f.payer ?? 0]?.display_name,
+    ),
+  ]
+})
+
+/* ---------------------------------------------------------------- 取数 */
+/** 只看某一张账单、而手里只有最近 500 笔：那一张单独取，不然老单子一笔都看不到 */
+const alone = computed(() => (ledger.truncated && typeof filter.value.scope === 'number' ? filter.value.scope : null))
+const aloneError = ref<string | null>(null)
+const source = computed(() => {
+  if (alone.value === null) return ledger.entries
+  return ledger.ofStatement?.id === alone.value ? ledger.ofStatement.entries : []
+})
+/** 眼前这份不是全部 */
+const partial = computed(() => ledger.truncated && alone.value === null)
+const loading = computed(() =>
+  alone.value === null ? !ledger.entries.length && ledger.pending > 0 : ledger.ofStatement?.id !== alone.value && !aloneError.value,
+)
+const failure = computed(() =>
+  alone.value !== null ? aloneError.value : ledger.entries.length ? null : ledger.lastError,
+)
+
+async function loadAlone() {
+  if (alone.value === null) return
+  aloneError.value = null
+  try {
+    await ledger.loadStatement(alone.value)
+  } catch (e) {
+    aloneError.value = errorText(e)
+  }
+}
+watch(alone, loadAlone, { immediate: true })
+
+/** 失败写在页面上或离线细带上，这儿不用再报 */
+const reload = () => {
+  ledger.refresh().catch(() => {})
+  void loadAlone()
+}
+// 每次进来都对一遍：室友刚记的那笔要看得见。开 App 那一发还在路上就不重复取
+onMounted(() => {
+  if (!ledger.pending) ledger.refresh().catch(() => {})
+})
+
+async function onRefresh(done: () => void) {
+  // done() 必须在 finally 里：断网时 refresh 抛异常，原来那个圈就一直转下去，
+  // 而下拉刷新最常用的场合恰恰是「好像没更新，我拉一下」—— 也就是网不好的时候
+  try {
+    await Promise.all([ledger.refresh(), loadAlone()])
+  } catch (e) {
+    $q.notify({ type: 'negative', message: errorText(e) })
+  } finally {
+    done()
+  }
+}
+
+/* ---------------------------------------------------------------- 列表 */
+/** 每笔账能被搜到的字。账没变就不重算，一个字一个字打的时候只剩比对 */
+const haystack = computed(() => {
+  const name = (id: number | null) => meta.byId[id ?? 0]?.display_name
+  return new Map(
+    source.value.map((e) => [
+      e.id,
+      searchText([labelOf(e), e.note, categoryOf(e)?.name, name(e.payer_id), name(e.to_member_id), Math.abs(e.amount_jpy)]),
+    ]),
+  )
+})
+const visible = computed(() => {
+  const list = filtered.value
+    ? source.value.filter((e) => matchesFilter(e, filter.value, (x) => helpedOf(x) !== null))
+    : source.value
+  if (!searching.value) return list
+  const hit = searchMatcher(ledger.search)
+  return list.filter((e) => hit(haystack.value.get(e.id)!))
+})
+
+const mineLine = (amount: number) => t('entry.mine', { amount: formatYen(amount) })
+
+/** 「17 笔 · 支出 ¥57,322 · 我 ¥19,107」。一笔支出都没有（筛的是收入或转账）时，合计的就是那一种 */
+const sumLine = computed(() => {
+  const s = sumsOf(visible.value, auth.me?.id)
+  const has = (kind: Entry['kind']) => visible.value.some((e) => e.kind === kind)
+  const sums = has('expense')
+    ? [`${t('kind.expense')} ${formatYen(s.expense)}`, mineLine(s.mine)]
+    : has('income')
+      ? [`${t('kind.income')} ${formatYen(s.income)}`, mineLine(s.myIncome)]
+      : [`${t('kind.settlement')} ${formatYen(s.settlement)}`]
+  return [t('filter.count', { n: visible.value.length }), ...sums].join(' · ')
+})
+
+/** 金额下面那行：这笔算到我头上多少。转账没有份额，只说我是哪一头 */
+function mineOf(e: Entry): string {
+  const me = auth.me?.id
+  if (e.kind === 'settlement') {
+    return e.payer_id === me ? t('entry.iSent') : e.to_member_id === me ? t('entry.iGot') : ''
+  }
+  const share = me === undefined ? 0 : (e.shares[me] ?? 0)
+  if (!share) return t('entry.notMine')
+  return t('entry.mine', { amount: e.kind === 'income' ? `+${formatYen(-share)}` : formatYen(share) })
+}
+
 /**
- * 某一天出过的账单，按日本时间的那一天归好（cut_at 是 UTC 时间戳，见 src/date.ts）。原来每个日期组都把全部单子过滤一遍、每张都格式化一次日期，
- * 模板里还调两次 —— 5 年的数据一次重画要 1.8 万次日期格式化（实测 17ms）
+ * 出过的账单按日本时间的那一天归好（cut_at 是 UTC 时间戳，见 src/date.ts）。
+ * 只看一部分账时不插：那条线是给完整的时间线用的。
+ * 账还没取到时也不插 —— 单子列表是另一个请求，先到了的话就是几行单子配「支出 ¥0」；
+ * 拉不全时比最早那笔还早的单子同理
  */
 const statementsByDay = computed(() => {
-  const out = new Map<string, Statement[]>()
+  const out = new Map<string, (Statement & { caption: string })[]>()
+  if (narrowed.value || !ledger.entries.length) return out
+  const from = partial.value ? ledger.entries.reduce((d, e) => (e.date < d ? e.date : d), '9999') : ''
   for (const st of statements.value) {
     const day = jstDateOf(st.cut_at)
-    const list = out.get(day)
-    if (list) list.push(st)
-    else out.set(day, [st])
+    if (day < from) continue
+    const range = st.covers_from && st.covers_to ? ` · ${shortDate(st.covers_from)} 〜 ${shortDate(st.covers_to)}` : ''
+    out.set(day, [...(out.get(day) ?? []), { ...st, caption: statementLabel(st) + range }])
   }
   return out
 })
-const NONE: Statement[] = []
-const statementsOn = (date: string) => statementsByDay.value.get(date) ?? NONE
+
+/** 画面上的一天。五百行的字全在这儿一次拼好，模板里不再逐行调函数 */
+const groups = computed(() => {
+  const today = todayJst()
+  const lang = locale.value as Lang
+  const me = auth.me?.id
+  const days = byDay(visible.value, statementsByDay.value.keys())
+  const oldest = days.at(-1)?.date.slice(0, 7)
+  // 完整的时间线才有月份条，合计也按整月算
+  const months = new Map(
+    narrowed.value ? [] : byDay(visible.value.map((e) => ({ ...e, date: e.date.slice(0, 7) }))).map((m) => [m.date, m.items]),
+  )
+  /** 跨到另一个月才插一条。拉不全时最早那个月只有半截，不给合计 */
+  function monthOf(ym: string) {
+    const s = sumsOf(months.get(ym) ?? [], me)
+    return {
+      label: monthLabel(ym),
+      sums: partial.value && ym === oldest ? '' : `${t('kind.expense')} ${formatYen(s.expense)}　${mineLine(s.mine)}`,
+    }
+  }
+  let ym = today.slice(0, 7)
+  return days.map(({ date, items }) => {
+    const crossed = !narrowed.value && date.slice(0, 7) !== ym
+    ym = date.slice(0, 7)
+    const { expense } = sumsOf(items, me)
+    return {
+      date,
+      label: dayLabel(date, lang, today),
+      expense: expense ? formatYen(expense) : '',
+      month: crossed ? monthOf(ym) : null,
+      statements: statementsByDay.value.get(date) ?? [],
+      rows: items.map((e) => ({
+        entry: e,
+        title: labelOf(e),
+        caption: captionOf(e),
+        amount: amountOf(e),
+        mine: mineOf(e),
+        color: colorOf(e),
+        icon: iconOf(e),
+      })),
+    }
+  })
+})
 
 /**
  * 点一条就去改它。已出账的也能改，差额进下一张账单的「上期结转」。
@@ -185,11 +357,7 @@ const statementsOn = (date: string) => statementsByDay.value.get(date) ?? NONE
  */
 function openEntry(e: Entry) {
   if (categoryOf(e)?.monthly) {
-    void router.push(
-      e.statement_id
-        ? { name: 'monthly', params: { statementId: String(e.statement_id) } }
-        : { name: 'monthly' },
-    )
+    void router.push({ name: 'monthly', params: e.statement_id ? { statementId: String(e.statement_id) } : {} })
     return
   }
   void router.push({ name: 'entry-edit', params: { id: String(e.id) } })
@@ -198,184 +366,152 @@ function openEntry(e: Entry) {
 function openStatement(id: number) {
   void router.push({ name: 'bill', params: { statementId: String(id) } })
 }
-
-/**
- * 筛选。三个条件都是「不选＝不限」，交集生效。
- *
- * 在前端过滤：数据本来就整批拉下来了（store 里 500 条），切筛选是瞬时的，
- * 不用每换一次都往返一趟服务器。
- */
-const fKind = ref<EntryKind | null>(null)
-const fCategory = ref<number | null>(null)
-const fPayer = ref<number | null>(null)
-/** 范围：'unbilled' ＝ 还没出账的，数字 ＝ 那一张账单上的。只从链接带进来，筛选条上一颗能清掉的签 */
-const fScope = ref<'unbilled' | number | null>(null)
-
-const anyFilter = computed(
-  () => fKind.value !== null || fCategory.value !== null || fPayer.value !== null || fScope.value !== null,
-)
-
-function clearFilters() {
-  fKind.value = null
-  fCategory.value = null
-  fPayer.value = null
-  fScope.value = null
-}
-
-const scopeLabel = computed(() => {
-  const s = fScope.value
-  if (s === null) return ''
-  if (s === 'unbilled') return t('filter.scopeUnbilled')
-  return t('filter.scopeStatement', { label: statementLabel(statements.value.find((x) => x.id === s)) || `#${s}` })
-})
-
-const visible = computed(() =>
-  ledger.entries.filter(
-    (e) =>
-      (fKind.value === null || e.kind === fKind.value) &&
-      (fCategory.value === null || e.category_id === fCategory.value) &&
-      (fPayer.value === null || e.payer_id === fPayer.value) &&
-      (fScope.value === null ||
-        (fScope.value === 'unbilled' ? e.statement_id === null : e.statement_id === fScope.value)),
-  ),
-)
-
-/**
- * 转账不算进合计：它是钱在两个人之间挪，不是花出去的。
- *
- * **除非你就是在看转账**：专门筛了「转账」还给个恒为 ¥0 的合计，那不是
- * 「转账不计入」的意思，那看着就是坏了。
- */
-const onlySettlements = computed(() => fKind.value === 'settlement')
-const filteredTotal = computed(() =>
-  visible.value.reduce(
-    (sum, e) => sum + (e.kind === 'settlement' && !onlySettlements.value ? 0 : e.amount_jpy),
-    0,
-  ),
-)
-
-const filters = computed(() => [
-  {
-    key: 'kind',
-    value: fKind.value,
-    label: fKind.value === null ? t('filter.kind') : t(`kind.${fKind.value}`),
-    options: (['expense', 'income', 'settlement'] as const).map((k) => ({
-      value: k,
-      label: t(`kind.${k}`),
-    })),
-    set: (v: unknown) => (fKind.value = v as EntryKind | null),
-  },
-  {
-    key: 'category',
-    value: fCategory.value,
-    label:
-      fCategory.value === null
-        ? t('filter.category')
-        : (meta.categoryById[fCategory.value]?.name ?? t('filter.category')),
-    options: meta.categories
-      .filter((c) => !c.archived)
-      .map((c) => ({ value: c.id, label: c.name })),
-    set: (v: unknown) => (fCategory.value = v as number | null),
-  },
-  {
-    key: 'payer',
-    value: fPayer.value,
-    label: fPayer.value === null ? t('filter.payer') : (meta.byId[fPayer.value]?.display_name ?? ''),
-    options: meta.activeMembersSelfFirst.map((m) => ({ value: m.id, label: m.display_name })),
-    set: (v: unknown) => (fPayer.value = v as number | null),
-  },
-])
-
-const grouped = computed(() => {
-  const map = new Map<string, Entry[]>()
-  for (const e of visible.value) {
-    const list = map.get(e.date) ?? []
-    list.push(e)
-    map.set(e.date, list)
-  }
-  // 出过账单的日子即使当天没有账目也要出现在时间线上（筛选时不补，那几行已经藏了）
-  for (const st of anyFilter.value ? [] : statements.value) {
-    const d = jstDateOf(st.cut_at)
-    if (!map.has(d)) map.set(d, [])
-  }
-  return [...map.entries()]
-    .sort((a, b) => (a[0] < b[0] ? 1 : -1))
-    .map(([date, items]) => ({ date, items }))
-})
-
-const { categoryOf, colorOf, iconOf, labelOf, helpCaptionOf } = useEntryLook()
-
-/**
- * 分摊摘要。**绝大多数账就是均分**，把「Go ¥1,833 / Kan ¥1,834 / Zen ¥1,833」
- * 原样列出来，每一行都被撑成两行，还把真正该被看见的那几笔特殊分摊淹掉了。
- * 所以均分只说一句「均分」，分得不一样才把数字摆出来。
- */
-function sharesText(e: Entry): string {
-  const rows = Object.entries(e.shares).filter(([, v]) => v !== 0)
-  if (!rows.length) return ''
-  const names = rows.map(([id]) => meta.byId[Number(id)]?.display_name ?? id)
-  const values = rows.map(([, v]) => v)
-  // 除不尽时余数落在某个人头上，差 1 円 —— 那仍然是均分
-  if (Math.max(...values) - Math.min(...values) <= 1) {
-    return rows.length === meta.activeMembers.length
-      ? t('entry.splitEven')
-      : t('entry.splitEvenAmong', { names: names.join(' / ') })
-  }
-  return rows.map((r, i) => `${names[i]} ${formatYen(r[1])}`).join(' / ')
-}
-
-async function onRefresh(done: () => void) {
-  // done() 必须在 finally 里：断网时 refresh 抛异常，原来那个圈就一直转下去，
-  // 而下拉刷新最常用的场合恰恰是「好像没更新，我拉一下」—— 也就是网不好的时候
-  try {
-    await ledger.refresh()
-  } catch (e) {
-    $q.notify({ type: 'negative', message: errorText(e) })
-  } finally {
-    done()
-  }
-}
-
 </script>
 
 <style scoped>
 /* 筛选条吸顶。列表很长，翻到一半想换个筛法不该先滚回顶上 */
 .filter-bar {
   position: sticky;
-  /* 吸在页签条的**下沿**。写 0 的话它会滚到固定顶栏底下去，
-     于是「翻到一半想换个筛法不该先滚回顶上」这句注释说的效果正好反过来 —— 
-     实测要往回滚三千多像素才找得回来 */
-  /* 用量出来的顶栏高度（含安全区、离线细带、草稿横幅），不用常数：
+  /* 吸在顶栏的**下沿**，用量出来的高度（含安全区、离线细带、草稿横幅），不用常数：
      顶栏里多出一条带子时，常数会让筛选条钻到它底下去 */
   top: var(--nagaya-header-h);
   z-index: 2;
+  padding: 4px 0;
   background: var(--nagaya-bg);
 }
+/* 带着范围那颗时一排放不下，横着滑。上下的 6px 是给 chip 伸出去的触控区留的 */
+.chips {
+  display: flex;
+  gap: 8px;
+  padding: 6px 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.chips::-webkit-scrollbar { display: none; }
 .chip {
+  position: relative;
   display: inline-flex;
+  flex: none;
   align-items: center;
-  /* 44 是拇指的底线。32 高的 chip 一排三个挨着，点错概率不低，
-     而点错的代价是「筛出来的合计变了但人没察觉」 */
-  height: 44px;
+  height: 34px;
   padding: 0 8px 0 14px;
   border: none;
   border-radius: var(--nagaya-r-pill);
   background: var(--nagaya-surface);
   box-shadow: var(--nagaya-shadow);
   color: var(--nagaya-ink-2);
-  font-size: 13px;
+  font: inherit;
+  font-size: var(--nagaya-fs-label);
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
 }
-.chip.on { background: var(--q-primary); color: #fff; }
+/* 看着 34 高，按得着的是 44：三颗挨着，点错的代价是合计变了人没察觉 */
+.chip::after { content: ''; position: absolute; inset: -5px -2px; }
+.chip.on { background: var(--q-primary); color: var(--nagaya-on-fill); }
+.chip.scope { padding-right: 10px; gap: 4px; }
+.options { min-width: 150px; }
 
-.statement-row { background: var(--nagaya-accent-bg); }
-/* 日期是卡片上方的一行小字，不再是一条灰带 */
-.date-head {
-  padding: 16px 28px 6px;
-  font-size: 12px;
+.sum-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 16px 0 28px;
+  color: var(--nagaya-ink-2);
+  font-size: var(--nagaya-fs-meta);
+}
+.clear {
+  flex: none;
+  min-height: 44px;
+  margin: -8px 0;
+  padding: 0 12px;
+  border: none;
+  background: transparent;
+  color: var(--nagaya-accent);
+  font: inherit;
+  font-size: var(--nagaya-fs-label);
   font-weight: 500;
+  cursor: pointer;
+}
+
+/* 日期和当天合计：左右边缘都和卡片里的字对齐（12 外边距 + 16 内边距） */
+.day-head,
+.month-bar {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 28px 7px;
+}
+.day-head {
+  font-size: var(--nagaya-fs-label);
+  font-weight: 600;
+  color: var(--nagaya-ink-2);
+}
+.day-head .num { font-weight: 500; color: var(--nagaya-ink-3); }
+.filter-bar + * .day-head:first-child { padding-top: 8px; }
+/* 月份条比日期头轻：它是路过时瞥一眼的，不是一天的标题 */
+.month-bar {
+  margin-top: 20px;
+  padding: 0 28px;
+  font-size: var(--nagaya-fs-meta);
   color: var(--nagaya-ink-3);
 }
-.day-card { margin-top: 0; }
+.month-bar + .day-head { padding-top: 10px; }
+.card { margin-top: 0; }
+
+.line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 60px;
+  padding: 9px 16px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+button.line { cursor: pointer; }
+button.line:active { background: var(--nagaya-press); }
+.line + .line { border-top: 1px solid var(--nagaya-line); }
+.dot {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--nagaya-on-fill);
+}
+.main { flex: 1; min-width: 0; }
+.main > *,
+.money > * { display: block; }
+.title,
+.main .caption { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.title { font-size: var(--nagaya-fs-body); font-weight: 500; line-height: 22px; }
+.caption { font-size: var(--nagaya-fs-meta); line-height: 18px; color: var(--nagaya-ink-3); }
+.money { flex: none; text-align: right; }
+.amount { font-size: var(--nagaya-fs-body); font-weight: 600; line-height: 22px; }
+.chevron { color: var(--nagaya-ink-4); }
+
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 72px 28px;
+  text-align: center;
+  color: var(--nagaya-ink-3);
+}
+.empty .clear { margin: 0; }
+.retry { min-height: 44px; }
+.more {
+  padding: 20px 28px 8px;
+  text-align: center;
+  font-size: var(--nagaya-fs-meta);
+  color: var(--nagaya-ink-3);
+}
 </style>

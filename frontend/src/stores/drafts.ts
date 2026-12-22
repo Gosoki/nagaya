@@ -139,9 +139,11 @@ export const useDrafts = defineStore('drafts', () => {
     const rejected: string[] = []
     /** 交上去的那几笔（后端回的样子）：横幅逐笔报「已记下 · 日用 ¥1,234」并给撤销 */
     const saved: Entry[] = []
-    for (const draft of [...mine.value]) {
-      // 补交进行中被丢弃了（点了「丢弃」、或者别的入口清过）：不许再交出去
-      if (!items.value.some((d) => d.id === draft.id)) continue
+    const queue = [...mine.value]
+    /** 补交进行中被丢弃了（点了「丢弃」、或者别的入口清过）的不算：不许再交出去 */
+    const alive = (d: Draft) => items.value.some((x) => x.id === d.id)
+    for (const [i, draft] of queue.entries()) {
+      if (!alive(draft)) continue
       try {
         // 走 ledger.create 而不是自己打接口：**「写完要刷哪几份缓存」只该有一处定义**。
         // 自己打的话账单缓存一份都不刷，而这个横幅在 /bill 上也挂着 ——
@@ -150,8 +152,13 @@ export const useDrafts = defineStore('drafts', () => {
         remove(draft.id)
         ok += 1
       } catch (e) {
-        if (e instanceof ApiError && e.code !== 'network') rejected.push(e.text)
-        else offline += 1
+        if (e instanceof ApiError && e.code !== 'network') {
+          rejected.push(e.text)
+          continue
+        }
+        // 连不上就别往下试了：每一笔都要等满超时，五笔就是一分多钟
+        offline = queue.slice(i).filter(alive).length
+        break
       }
     }
     return { ok, offline, rejected, saved }

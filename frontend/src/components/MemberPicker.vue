@@ -1,6 +1,6 @@
 <!-- 成员选择：一排头像，点一下就换。比下拉菜单少一次点击。 -->
 <template>
-  <div class="row items-center q-gutter-xs">
+  <div class="row items-center no-wrap picks">
     <button
       v-for="m in members"
       :key="m.id"
@@ -8,7 +8,7 @@
       type="button"
       :aria-pressed="modelValue === m.id"
       :class="{ on: modelValue === m.id }"
-      :style="modelValue === m.id ? { background: m.color } : {}"
+      :style="modelValue === m.id ? { backgroundColor: m.color } : {}"
       :data-label="short(m.display_name)"
       :aria-label="m.display_name"
       :title="m.display_name"
@@ -42,16 +42,17 @@ function short(name: string): string {
 </script>
 
 <style scoped>
+.picks { margin-right: -2px; }     /* 每颗外圈那 2px 是透明的，右端才和下面的线对齐 */
 .pick {
   /* 网格：两层内容叠在同一格里，格子宽度取两者的最大值 */
   display: inline-grid;
   place-items: center;
   min-width: 54px;
-  height: 42px;                 /* 34 太小了，一排三个挨着，拇指容易点到旁边那个 */
-  padding: 0 14px;
-  border-radius: 21px;
-  border: none;
-  background: var(--nagaya-fill);
+  height: 44px;                 /* 拇指的底线：一排三个挨着，矮了容易点到旁边那个 */
+  padding: 0 12px;
+  border-radius: 22px;
+  border: 2px solid transparent;   /* 看着 40，点得到的是 44 */
+  background: var(--nagaya-fill) padding-box;
   color: var(--nagaya-ink-2);
   font-size: 15px;
   cursor: pointer;
@@ -71,5 +72,5 @@ function short(name: string): string {
   visibility: hidden;
 }
 .pick .label { grid-area: 1 / 1; }
-.pick.on { color: #fff; font-weight: 600; }
+.pick.on { color: var(--nagaya-on-fill); font-weight: 600; }
 </style>

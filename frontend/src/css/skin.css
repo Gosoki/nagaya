@@ -7,7 +7,7 @@
  *
  * 形状语言（2026-09 改版）：
  *   * 页面是一层浅灰底，内容一块块摆在圆角卡片上（iOS 的分组列表那一路）；
- *   * 顶栏、底栏半透明 + 背景模糊，滚动时内容从底下透过去；
+ *   * 顶栏、底栏是实底：半透明加模糊试过，底下的字会从标签旁边透出来；
  *   * 页签一律是「分段控件」：一条浅槽里滑着一块。记一笔那条的滑块是
  *     实心的记账类型色 —— 选错类型的代价比选错页签大，值得更硬的提示。
  */
@@ -16,23 +16,15 @@
    顶栏 / 底栏
    ------------------------------------------------------------------ */
 .app-bar {
-  background: var(--nagaya-bar-solid);
+  background: var(--nagaya-bar);
   color: var(--nagaya-ink);
-}
-/* 模糊只在支持的浏览器上开；不支持的退回上面那个不透明底，字照样看得清 */
-@supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
-  .app-bar {
-    background: var(--nagaya-bar);
-    -webkit-backdrop-filter: saturate(180%) blur(20px);
-    backdrop-filter: saturate(180%) blur(20px);
-  }
 }
 /* 分隔用 0.5px 的影子线，不用 border：border 会算进高度，
    而顶栏/底栏的高度 Quasar 要拿去推内容 */
 .q-header.app-bar { box-shadow: 0 0.5px 0 var(--nagaya-line); }
 .q-footer.app-bar { box-shadow: 0 -0.5px 0 var(--nagaya-line); }
 
-/* 底部三格导航。选中那格的图标后面垫一颗药丸 —— 光靠变色，
+/* 底部四格导航。选中那格的图标后面垫一颗药丸 —— 光靠变色，
    浅色主题下「藏青 vs 灰」在户外看不太出来 */
 .nav-tabs .q-tab {
   min-height: 62px;
@@ -57,9 +49,9 @@
 
 /* ------------------------------------------------------------------
    分段控件
-   顶栏里那几条（账单的「未出账/已出账」、更多的「流水/设置」、
-   记一笔的「支出/收入/转账/备忘」）。**高度一样**：52 ＝ 7 + 38 + 7，
-   三个分区之间切换时，底下的内容不会上下跳。
+   顶栏里那几条（账单的「未出账/已出账」、记一笔的「支出/收入/转账/备忘」）。
+   **高度一样**：52 ＝ 7 + 38 + 7，和流水的搜索框、设置的标题也一样高 ——
+   四个分区之间切换时，底下的内容不会上下跳。
    ------------------------------------------------------------------ */
 .bill-tabs,
 .kind-toggle {
@@ -87,11 +79,10 @@
 .bill-tabs .q-tab__label { font-size: 15px; font-weight: 500; }
 .bill-tabs .q-tab__indicator { display: none; }
 .bill-tabs .q-tab.q-tab--active {
-  background: var(--nagaya-surface);
+  background: var(--nagaya-seg-thumb);
   color: var(--nagaya-ink) !important;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
 }
-html.dark .bill-tabs .q-tab.q-tab--active { background: var(--nagaya-surface-2); box-shadow: none; }
 .bill-tabs .q-tab--inactive { opacity: 1; }
 
 /* 记账类型那种（q-btn-toggle）：滑块是实心的类型色（toggle-color 给的），白字 */
@@ -105,6 +96,12 @@ html.dark .bill-tabs .q-tab.q-tab--active { background: var(--nagaya-surface-2);
   font-weight: 500;
   transition: background-color 0.18s, color 0.18s;
 }
+/* 上面两种看着 34 高，手指点得到的是 44（页签那种 Quasar 会裁掉溢出的，得放开） */
+.bill-tabs,
+.bill-tabs .q-tabs__content { overflow: visible; }
+.bill-tabs .q-tab { overflow: visible; }
+.bill-tabs .q-tab::after,
+.kind-toggle .q-btn::after { content: ''; position: absolute; inset: -5px 0; }
 /* 选中/没选中认 aria-pressed（q-btn-toggle 自己写的）。**不认 .q-btn--active** ——
    那是 Quasar 的「按下」态：按住哪一格哪一格变粗，松手又还原，整条跟着跳 */
 .kind-toggle .q-btn[aria-pressed='false'] { color: var(--nagaya-ink-2); }
@@ -127,6 +124,8 @@ html.dark .bill-tabs .q-tab.q-tab--active { background: var(--nagaya-surface-2);
   font-size: 13px;
   font-weight: 500;
 }
+/* 看着 30 高，手指点得到的是 44 */
+.mini-seg .q-btn::after { content: ''; position: absolute; inset: -7px 0; }
 .mini-seg .q-btn[aria-pressed='false'] { color: var(--nagaya-ink-2); }
 
 /* ------------------------------------------------------------------
@@ -146,7 +145,7 @@ html.dark .bill-tabs .q-tab.q-tab--active { background: var(--nagaya-surface-2);
 /* 每页最后一块底下留出同样的 12px，别顶着底栏 */
 .q-page { padding-bottom: 12px; }
 
-/* 折叠起来的卡片（应用设置、固定费项目、系统设置）只剩这一条标题：上下对称，字在正中。
+/* 折叠起来的卡片只剩这一条标题：上下对称，字在正中。
    标题条平时是上 16 下 4 —— 那是给「下面紧跟着列表」留的，单独一条时字就沉到了下半截 */
 .bill-section > .section-head:only-child {
   min-height: 56px;
@@ -212,12 +211,15 @@ html.dark .bill-tabs .q-tab.q-tab--active { background: var(--nagaya-surface-2);
 .q-btn--outline::before { border-color: var(--nagaya-line-2); }
 /* 固定操作条上的主按钮（记入账、出账单）：大一号 */
 .actions .q-btn { border-radius: 14px; }
+/* 描边的那颗铺成白的：和操作条的灰底分开，看得出是颗按钮 */
+.actions .q-btn--outline { background: var(--nagaya-surface) !important; }
 
 /* 提示条：深色胶囊，和系统的 toast 一个样 */
 .q-notification {
   border-radius: 14px;
   box-shadow: var(--nagaya-shadow-up);
 }
+.q-notification.bg-positive { background: var(--nagaya-pos-fill) !important; }
 
 /* 日期选择器。日子那一格保持正圆 —— 上面那条全局圆角会把它们变成圆角方块 */
 .q-date { background: var(--nagaya-surface-2); color: var(--nagaya-ink); }
@@ -235,3 +237,93 @@ html.dark .q-checkbox__inner--truthy.text-primary { color: var(--q-primary) !imp
 
 /* 骨架屏的底 */
 .q-skeleton { background: var(--nagaya-fill-2); }
+
+/* ------------------------------------------------------------------
+   设置页的一行：名称在左、控件在右、一句说明在下（components/settings/）
+   ------------------------------------------------------------------ */
+.set-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 52px;
+  padding: 4px 16px;
+  border: none;
+  background: none;
+  color: var(--nagaya-ink);
+  font: inherit;
+  text-align: left;
+}
+button.set-row { cursor: pointer; }
+/* 行与行之间的线从字的左边起，不顶到卡片边 */
+.set-row + .set-row::before,
+.set-block + .set-block::before,
+.set-row + .set-block::before,
+.set-block + .set-row::before,
+.fold + .fold::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 0;
+  height: 1px;
+  background: var(--nagaya-line);
+}
+/* 带说明或整宽输入框的一项：里头第一行还是 .set-row，自己不画线 */
+.set-block,
+.fold { position: relative; }
+.set-label { display: block; font-size: var(--nagaya-fs-body); line-height: 1.35; }
+.set-note { display: block; font-size: var(--nagaya-fs-meta); line-height: 1.5; color: var(--nagaya-ink-3); }
+.set-block > .set-note { padding: 0 16px 10px; margin-top: -4px; }
+/* 说明后面那个「更多」，和行尾的文字按钮：看着是一个词，手指点得到的有 44 高 */
+.set-link {
+  position: relative;
+  padding: 0 4px;
+  border: none;
+  background: none;
+  color: var(--nagaya-accent);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.set-link::after { content: ''; position: absolute; inset: -14px -6px; }
+.set-link.danger { color: var(--nagaya-neg); }
+.set-link:disabled { color: var(--nagaya-ink-4); }
+.set-input {
+  width: 160px;
+  height: 36px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--nagaya-r-sm);
+  outline: none;
+  background: var(--nagaya-fill);
+  color: inherit;
+  font: inherit;
+  font-size: 16px;             /* 16 是 iOS 的底线：再小一点，聚焦时整页会被放大 */
+  text-align: right;
+}
+.set-input:focus { box-shadow: inset 0 0 0 1.5px var(--nagaya-accent); }
+.set-input::placeholder { color: var(--nagaya-ink-4); }
+/* 占一整行的（路径、一行一条的列表） */
+.set-input.wide { display: block; width: calc(100% - 32px); margin: 0 16px 10px; text-align: left; }
+
+/* ------------------------------------------------------------------
+   手感：按钮和点得动的行按下去有反应；长按不弹 iOS 的选字和放大镜。
+   静态的文字、金额照样选得中、复制得走
+   ------------------------------------------------------------------ */
+button,
+[role='button'],
+.q-btn,
+.q-tab,
+.q-item--clickable {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+/* 点得动的行里也会有输入框，别把它一起锁了 —— Safari 上锁了就打不进字 */
+input,
+textarea { -webkit-user-select: text; user-select: text; }
+button:not(.q-btn):not(.set-row):not(:disabled):active { opacity: 0.55; }
+button.set-row:active,
+.q-item--clickable:active { background: var(--nagaya-press); }

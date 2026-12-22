@@ -13,6 +13,12 @@ import { digitsOf } from 'src/digits'
 /** 框里那串字是多少钱。空的、认不出的都是 0 */
 export const amountOf = (text: string): number => Number(digitsOf(text)) || 0
 
+/** 这一笔的备注（日期区间、度数）。没写时库里存的是分类名（或者空着），那不算备注 */
+export const noteOf = (title: string | null | undefined, name: string): string => {
+  const text = (title ?? '').trim()
+  return text === name.trim() ? '' : text
+}
+
 /** 面板上手里的那份状态（MonthlyFixed 的行在结构上满足它） */
 interface Typed {
   text: string
@@ -86,13 +92,20 @@ export function payerOf(
   return living(row.default_payer_id) ?? row.last_payer_id ?? ctx.fallback
 }
 
-type Sendable = { text: string; rule_override: Record<string, unknown> | null }
+type Sendable = { text: string; note: string; rule_override: Record<string, unknown> | null }
+
+/**
+ * 还没录过、金额也没填，只写了备注或者先调了分摊：**没有东西可存**，留着等金额一起存。
+ * 不算「没存上」—— 标红、拦出账都是冤枉它
+ */
+export const waitsForAmount = (r: Sendable & Pick<MonthlyRow, 'entry_id'>): boolean =>
+  r.entry_id === null && amountOf(r.text) === 0 && Boolean(r.note.trim() || r.rule_override)
 
 /**
  * 这一次保存发出去的是什么。**比内容，不比引用**：SplitEditor 只要碰过，
  * 金额一变就会重新 emit 一个内容相同的新对象 —— 比引用的话每次都多存一遍
  */
-export const saveSig = (r: Sendable): string => JSON.stringify([r.text, r.rule_override])
+export const saveSig = (r: Sendable): string => JSON.stringify([r.text, r.note, r.rule_override])
 
 /**
  * 存成功之后清不清「没存上」。**只有发出去之后这一行没再被改过才清。**
@@ -101,7 +114,7 @@ export const saveSig = (r: Sendable): string => JSON.stringify([r.text, r.rule_o
  * 失焦先把打了一半的数发出去、click 再改框），排在后面的那次保存一看「不 dirty」就走了 ——
  * 屏幕上是新数、库里是旧数，框不红、「改完自动保存」照写。展开区里改的分摊同样被吞。
  * 现在改过就留着 dirty：排着的那次接着存（POST 回来已经有 entry_id，下一次走 PATCH，
- * 不会多记一笔）；没排着的（只改了分摊）照常标红，收起、离屏、出账时 flush 存上
+ * 不会多记一笔）；没排着的（只改了分摊）等停手后自动存，收起、离屏、出账时也会 flush
  */
 export function settleSaved(r: Sendable & { dirty: boolean }, sent: string): boolean {
   if (saveSig(r) !== sent) return false
@@ -116,6 +129,10 @@ export function settleSaved(r: Sendable & { dirty: boolean }, sent: string): boo
  *   'keep'     —— 留着没存上的输入（服务器那边这一项没动过）；
  *   'taken'    —— 手里那一笔被出账带走了：输入丢掉、说一声（留着的话下一次失焦把它记进下一期）；
  *   'same'     —— 服务器这一项在我没看见时变了，但和我填的一样：采用服务器的，不再写；
+ *   'noteOnly' —— 变了，可钱上没有分歧、只有备注是我写的：金额用服务器现在的，备注留着补上去。
+ *                 框里那个没动过的旧数**不能算我填的** —— 当成冲突让人选，选「用我这边的」
+ *                 就把别人刚改的金额写回旧数；
+ *   'noteLost' —— 同上，可备注那边也被改成了别的：用服务器的，告诉人他写的没存上；
  *   'conflict' —— 变了而且不一样：**不许自动写**，标出来让人选用哪个。
  *
  * 「变了」是：我这行是新的、服务器上却已经有了一笔（室友记了，或者我自己的 POST
@@ -125,26 +142,43 @@ export function settleSaved(r: Sendable & { dirty: boolean }, sent: string): boo
  * 换上新 version 再 PATCH，乐观锁在这一屏上等于没有。
  * 自己存成功时 entry_id/version 已经写回手里这一行，所以自己的写入不会被认成「变了」
  */
-export type Merge = 'server' | 'keep' | 'taken' | 'same' | 'conflict'
+export type Merge = 'server' | 'keep' | 'taken' | 'same' | 'noteOnly' | 'noteLost' | 'conflict'
+
+type HeldNote = Pick<MonthlyRow, 'entry_id' | 'title'> & { note: string }
+/** 手里那份备注是从什么改起的：已录的是上次看到的那条，新的一行从空的写起 */
+const noteBase = (held: HeldNote, name: string) => (held.entry_id === null ? '' : noteOf(held.title, name))
+
+/** 备注是不是我改过的。没改过就该跟着服务器走 —— 拿旧的那份存回去，会盖掉别人刚写的 */
+export const noteTouched = (held: HeldNote, name: string): boolean => held.note.trim() !== noteBase(held, name)
 
 export function mergeHeld(
   held:
     | (Typed &
-        Pick<MonthlyRow, 'entry_id' | 'version'> & {
+        Pick<MonthlyRow, 'entry_id' | 'version' | 'amount' | 'title'> & {
+          note: string
           rule_override: Record<string, unknown> | null
           conflict: unknown
         })
     | undefined,
-  r: Pick<MonthlyRow, 'entry_id' | 'version' | 'amount'>,
+  r: Pick<MonthlyRow, 'entry_id' | 'version' | 'amount' | 'title' | 'name'>,
 ): Merge {
   if (!held?.dirty) return 'server'
   if (held.entry_id !== null && held.entry_id !== r.entry_id) return 'taken'
   const moved = held.entry_id === null ? r.entry_id !== null : held.version !== r.version
   // 没变：还挂着没选的冲突就接着挂着
   if (!moved) return held.conflict ? 'conflict' : 'keep'
-  // 我这边本来就没要记什么（新的一行、框是空的）：没什么可冲突的
-  if (held.entry_id === null && amountOf(held.text) === 0) return 'server'
-  return amountOf(held.text) === (r.amount ?? 0) && held.rule_override === null ? 'same' : 'conflict'
+  // 新的一行、框是空的：钱上没什么可冲突的。先写好的备注（金额等账单来了再填）不能跟着没了
+  if (held.entry_id === null && amountOf(held.text) === 0) {
+    const theirs = noteOf(r.title, r.name)
+    if (!held.note.trim() || held.note.trim() === theirs) return 'server'
+    return theirs ? 'noteLost' : 'noteOnly'
+  }
+  // 金额或分摊是我动过的吗。框里还是上次那个数、分摊没碰过：我改的只可能是备注
+  const money = held.entry_id === null || amountOf(held.text) !== (held.amount ?? 0) || held.rule_override !== null
+  if (money && (amountOf(held.text) !== (r.amount ?? 0) || held.rule_override !== null)) return 'conflict'
+  const theirs = noteOf(r.title, r.name)
+  if (!noteTouched(held, r.name) || held.note.trim() === theirs) return money ? 'same' : 'server'
+  return theirs === noteBase(held, r.name) ? 'noteOnly' : 'noteLost'
 }
 
 /**

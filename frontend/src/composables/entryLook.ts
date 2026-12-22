@@ -8,7 +8,9 @@
 import { useI18n } from 'vue-i18n'
 
 import type { Entry } from 'src/api/types'
+import { splitLook } from 'src/core/entryList'
 import { helpBuyFor } from 'src/core/helpBuy'
+import { formatYen } from 'src/i18n'
 import { FALLBACK } from 'src/palette'
 import { useMeta } from 'src/stores/meta'
 import { KIND_COLOR } from 'src/theme'
@@ -41,11 +43,30 @@ export function useEntryLook() {
       t(`kind.${e.kind}`)
     )
   }
-  /** 流水那一行的小字：「Go 替 Kan 买」。不是帮买就是空串，调用方照原样写付款人和分摊 */
-  const helpCaptionOf = (e: Entry) => {
-    const helped = helpedOf(e)
-    return helped === null ? '' : t('entry.helpBy', { payer: nameOf(e.payer_id), name: nameOf(helped) })
+  /** 谁经手的：「甘付」/「甘收」/「吴 → 単」 */
+  const byOf = (e: Entry) => {
+    const name = nameOf(e.payer_id)
+    if (e.kind === 'settlement') return `${name} → ${nameOf(e.to_member_id ?? 0)}`
+    return e.kind === 'income' ? t('entry.receivedBy', { name }) : t('entry.paidBy', { name })
   }
+  /**
+   * 流水那一行的小字：「甘付 · 均分」「甘付 · 吴不算」「甘 替 単 买」。
+   * **不写每个人多少**：三个人的份额连成一串，窄屏上总截掉最后一个人；自己那份在右边单独写
+   */
+  const captionOf = (e: Entry) => {
+    const helped = helpedOf(e)
+    // 没写名目的帮买，名字已经是「替 単 买」了，不再说第二遍
+    if (helped !== null) return e.title ? t('entry.helpBy', { payer: nameOf(e.payer_id), name: nameOf(helped) }) : byOf(e)
+    if (e.kind === 'settlement') return byOf(e)
+    const look = splitLook(e, meta.membersOn(e.date).map((m) => m.id))
+    const how =
+      look === 'uneven'
+        ? t('entry.splitUneven')
+        : look.length ? t('entry.splitWithout', { names: look.map(nameOf).join(t('entry.nameSep')) }) : t('entry.splitEven')
+    return `${byOf(e)} · ${how}`
+  }
+  /** 金额：收入库里存负数，屏幕上写成「+¥9,999」 */
+  const amountOf = (e: Entry) => (e.kind === 'income' ? `+${formatYen(-e.amount_jpy)}` : formatYen(e.amount_jpy))
 
-  return { categoryOf, colorOf, iconOf, labelOf, helpCaptionOf }
+  return { categoryOf, helpedOf, colorOf, iconOf, labelOf, byOf, captionOf, amountOf }
 }

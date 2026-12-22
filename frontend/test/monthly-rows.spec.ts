@@ -17,20 +17,25 @@ import {
   jumpFactor,
   lastAction,
   mergeHeld,
+  noteOf,
+  noteTouched,
   payerOf,
   saveSig,
   settleSaved,
+  waitsForAmount,
 } from '../src/core/monthlyRows'
 
 /** 面板上的一行，只带判定用得到的那几样 */
 function row(over: Record<string, unknown> = {}) {
   return {
     text: '',
+    note: '',
     dirty: false,
     rule_override: null as Record<string, unknown> | null,
     entry_id: null as number | null,
     version: null as number | null,
     amount: null as number | null,
+    title: null as string | null,
     entry_count: 0,
     carry_amount: null as number | null,
     carry_blocked: null as string | null,
@@ -160,7 +165,7 @@ describe('谁垫的（#23）', () => {
 })
 
 describe('重建时手里那一行怎么办（#22）', () => {
-  const server = (over: Record<string, unknown> = {}) => ({ entry_id: null as number | null, version: null as number | null, amount: null as number | null, ...over })
+  const server = (over: Record<string, unknown> = {}) => ({ entry_id: null as number | null, version: null as number | null, amount: null as number | null, title: null as string | null, name: '电费', ...over })
 
   it('手里没东西 / 没 dirty → 照服务器的来', () => {
     expect(mergeHeld(undefined, server())).toBe('server')
@@ -203,6 +208,15 @@ describe('重建时手里那一行怎么办（#22）', () => {
 
   it('我这边是个空着的新行 → 没什么可冲突的', () => {
     expect(mergeHeld(row({ text: '', dirty: true }), server({ entry_id: 45, version: 1, amount: 3000 }))).toBe('server')
+  })
+
+  it('金额还空着、先写好了备注，室友把这一项记了 → 备注不能一声不响地没了', () => {
+    const held = row({ note: '523kWh', dirty: true })
+    const now = server({ entry_id: 45, version: 1, amount: 9000 })
+    const name = now.name
+    expect(mergeHeld(held, { ...now, title: name }), '他没写备注：补上去').toBe('noteOnly')
+    expect(mergeHeld(held, { ...now, title: '11月分' }), '他写了别的：用他的，说一声').toBe('noteLost')
+    expect(mergeHeld(held, { ...now, title: '523kWh' })).toBe('server')
   })
 
   it('还没选的冲突，服务器没再变 → 接着挂着', () => {
@@ -270,5 +284,66 @@ describe('出账前兜底存 / 离屏兜底存：每一步现取那一行（R8�
       },
     )
     expect(names).toEqual(['房租'])
+  })
+})
+
+describe('备注', () => {
+  it('库里存的就是分类名 ＝ 没写', () => {
+    expect(noteOf('水费', '水费')).toBe('')
+    expect(noteOf(null, '水费')).toBe('')
+    expect(noteOf(' 10.09-12.09 ', '水费')).toBe('10.09-12.09')
+  })
+
+  it('存到一半又改了备注 → 留着接着存，不许吞掉', () => {
+    const r = row({ text: '4,320', note: '', dirty: true, entry_id: 5 })
+    const sent = saveSig(r)
+    r.note = '21m³'
+    expect(settleSaved(r, sent)).toBe(false)
+    expect(r.dirty).toBe(true)
+  })
+
+  it('只写了备注、还没填金额：等着，不算没存上；填了金额或者已经录过就要存', () => {
+    expect(waitsForAmount(row({ note: '21m³' }))).toBe(true)
+    expect(waitsForAmount(row({ note: '21m³', text: '4,320' }))).toBe(false)
+    expect(waitsForAmount(row({ note: '21m³', entry_id: 5 }))).toBe(false)
+    expect(waitsForAmount(row())).toBe(false)
+  })
+
+  it('室友记了同一个数：我多写的备注要补上去；他已经写了就用他的', () => {
+    const held = row({ text: '4,320', note: '21m³', dirty: true })
+    const base = { entry_id: 45, version: 1, amount: 4320, name: '水费' }
+    expect(mergeHeld(held, { ...base, title: '水费' })).toBe('noteOnly')
+    expect(mergeHeld(held, { ...base, title: '21m³' })).toBe('same')
+    expect(mergeHeld(held, { ...base, title: '10 月分' }), '用他的，但得告诉我我那句没存上').toBe('noteLost')
+    expect(mergeHeld(held, { ...base, title: '水费', amount: 4000 })).toBe('conflict')
+  })
+
+  describe('已录的那一笔我只改了备注，别人同时动了它（BILL-3）', () => {
+    const held = (over = {}) =>
+      row({ text: '6,273', note: '12月分', dirty: true, entry_id: 107, version: 1, amount: 6273, title: '11月', ...over })
+    const now = { entry_id: 107, version: 2, amount: 6273, title: '11月', name: '网费' }
+
+    it('他换了垫付人 / 改了金额：我的备注补上去，金额用他的，不当成冲突', () => {
+      expect(mergeHeld(held(), now)).toBe('noteOnly')
+      expect(mergeHeld(held(), { ...now, amount: 6500 }), '「用我这边的」会把 6,500 写回 6,273').toBe('noteOnly')
+    })
+
+    it('他也改了备注：不一样 → 说一声没存上；正好一样 → 不出声', () => {
+      expect(mergeHeld(held(), { ...now, title: '光回線' })).toBe('noteLost')
+      expect(mergeHeld(held({ title: '网费' }), { ...now, title: '光回線' }), '原来没有备注的').toBe('noteLost')
+      expect(mergeHeld(held(), { ...now, title: '12月分' })).toBe('server')
+    })
+
+    it('打了几下又改了回去：没有我的东西，照服务器的来', () => {
+      expect(mergeHeld(held({ note: '11月' }), { ...now, amount: 6500 })).toBe('server')
+    })
+
+    it('金额、分摊我也动过的，照旧要人选；备注没碰过就不算我写的', () => {
+      expect(mergeHeld(held({ text: '6,400' }), { ...now, amount: 6500 })).toBe('conflict')
+      expect(mergeHeld(held({ rule_override: { mode: 'ratio' } }), now)).toBe('conflict')
+      expect(noteTouched(held({ note: '11月' }), '网费'), '拿旧备注存回去会盖掉他刚写的').toBe(false)
+      expect(noteTouched(held(), '网费')).toBe(true)
+      expect(noteTouched(held({ entry_id: null, note: '' }), '网费')).toBe(false)
+    })
   })
 })

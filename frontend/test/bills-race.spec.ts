@@ -163,6 +163,41 @@ describe('账单缓存的竞态', () => {
     expect(calls.filter((c) => c === '/api/monthly'), '途中写过就得再取一次').toHaveLength(3)
   })
 
+  it('固定费没存完就离开：取到存完之后的样子才解锁，取不到就一直锁着', async () => {
+    const bills = useBills()
+    payloads.set('/api/monthly', { default_date: '2026-12-23', rows: [], total: 0 })
+    failures.add('/api/monthly')
+    let done = false
+    const lock = bills.settle('draft', Promise.resolve())
+    void lock.opened.then(() => (done = true))
+    expect(bills.locks.get('draft')?.failed).toBe(false)
+    await lock.tried
+    expect(bills.locks.get('draft')?.failed, '网断了：那几格可能其实记上了，不许放人进去再填').toBe(true)
+    await bills.loadMonthly('draft').catch(() => {})
+    expect(bills.locks.has('draft')).toBe(true)
+    expect(done).toBe(false)
+
+    failures.clear()
+    await bills.loadMonthly('draft')              // 网回来 / 切回前台 / 点重试
+    expect(bills.locks.has('draft')).toBe(false)
+    await lock.opened
+  })
+
+  it('固定费还在存的时候，存之前发出去的那一发回来了：不算数，不解锁', async () => {
+    const bills = useBills()
+    payloads.set('/api/monthly', { default_date: '2026-12-23', rows: [], total: 0 })
+    const open = gate('/api/monthly')
+    const early = bills.loadMonthly('draft')      // 新面板挂上时取的
+    let stored!: () => void
+    const lock = bills.settle('draft', new Promise<void>((r) => (stored = r)))
+    stored()
+    await new Promise((r) => setTimeout(r, 10))
+    open()
+    await Promise.all([early, lock.tried])
+    expect(calls.filter((c) => c === '/api/monthly').length, '存完得重新取一发').toBeGreaterThan(1)
+    expect(bills.locks.has('draft')).toBe(false)
+  })
+
   it('新记一笔支出不去重算翻过的旧账单，记一笔转账才去', async () => {
     const bills = useBills()
     payloads.set('/api/statements', [{ id: 7, label: '9/1 出账' }])
@@ -273,5 +308,18 @@ describe('账单缓存的竞态', () => {
     expect(bills.lastError, '草稿页还没取到').toBeTruthy()
     bills.tab = 'current'
     expect(bills.lastError, '已出账这一页取成了，不该挂草稿的报错').toBeNull()
+  })
+
+  it('预热：缓存过的几张不再重取，但单子列表照取 —— 别人刚出的那张要认得出来', async () => {
+    const bills = useBills()
+    payloads.set('/api/statements', [{ id: 7, label: '' }])
+    payloads.set('/api/monthly', { rows: [] })
+    bills.warm()
+    await vi.waitFor(() => expect(Object.keys(bills.views).sort()).toEqual(['draft', 'st:7']))
+    await vi.waitFor(() => expect(bills.monthly.draft).toBeTruthy())
+    calls.length = 0
+    bills.warm()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(calls).toEqual(['/api/statements'])
   })
 })

@@ -1,9 +1,8 @@
 /**
- * 「余数归谁 ＝ 逐笔轮转」时，那 1 円归谁**取决于 entry.id**。
+ * 「余数归谁 ＝ 逐笔轮转」时，那 1 円归谁**取决于种子**，种子由后端记账时挑（backend/app/core/rotate.py）。
  *
- * 这条事实撑着 SplitEditor 里的 rotateUnknown：新记的一笔还没有 id，
- * 这边只能拿 0 去算 —— 三个人分摊时三次里有两次会指错人。
- * 哪天轮转依据改了、或者这个判据失效了，这条会先红。
+ * 这条事实撑着 SplitEditor 里的 rotateUnknown：新记的一笔还没有种子，
+ * 这边只能拿 0 去算 —— 会指错人。哪天这个判据失效了，这条会先红。
  */
 import { describe, expect, it } from 'vitest'
 

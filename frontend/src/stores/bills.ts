@@ -16,7 +16,7 @@
  * 缓存的是钱，所以规矩是「可以旧一个来回，不能旧一整屏」：每次进页面必发请求。
  */
 import { defineStore } from 'pinia'
-import { computed, ref, watch } from 'vue'
+import { computed, ref, shallowReactive, watch } from 'vue'
 
 import { api, errorText } from 'src/api/client'
 import type { Bill, Entry, MonthlyData, Statement } from 'src/api/types'
@@ -36,7 +36,7 @@ export type BillTab = 'draft' | 'current'
 /**
  * 账单页的明细一次拉多少笔（后端上限）。原来是 200：一期超过 200 笔时「本期其他」
  * 悄悄少列最早那几十笔，头卡片的笔数和合计却是全量的。拉满了还对不上，
- * BillView 在列表底下说「还有 N 笔没列出」
+ * BillSpending 在列表底下说「还有 N 笔没列出」
  */
 export const BILL_ENTRY_LIMIT = 1000
 const TAB_STORE_KEY = 'nagaya.billTab'
@@ -306,8 +306,47 @@ export const useBills = defineStore('bills', () => {
     // 和账单那边同一条规矩：出账之前发出去的这一发，回来的是已经归进新单子的
     // 那批固定费。写进去的话，「未出账」那页会把它们当本期草稿画出来，还可点可改
     if (gen === generation) monthly.value = { ...monthly.value, [ck]: d }
+    if (locks.get(ck)?.failed) unlock(ck)
     return d
   }
+
+  /**
+   * 人已经离开固定费那一屏、没存完的还在路上的那几份。马上又切回来的新面板看着它：
+   * 这会儿框里是存之前的样子，先不让填（MonthlyFixed）。
+   *
+   * **取到存完之后的样子才解锁**，取不到就一直锁着（failed）等下一次取成 —— 网回来、切回前台、点「重试」都会取。
+   * 没取到也放行的话，那几格是空的、其实已经记上了，照着再填就是两笔
+   */
+  interface Lock {
+    /** 存完、并且头一次重取有了结果（成没成都算） */
+    tried: Promise<void>
+    failed: boolean
+    open: () => void
+  }
+  const locks = shallowReactive(new Map<string, Lock>())
+  function unlock(ck: string): void {
+    locks.get(ck)?.open()
+    locks.delete(ck)
+  }
+  /** stored ＝ 都存过一遍的那一刻。返回的在解锁时才落定 */
+  function settle(ck: string, stored: Promise<unknown>): { tried: Promise<void>; opened: Promise<void> } {
+    let open!: () => void
+    const opened = new Promise<void>((r) => (open = r))
+    const tried: Promise<void> = stored
+      .then(() => {
+        monthlyWritten()       // 回话丢了的那笔可能已经记上：存之前发出去的那一发不算数
+        return loadMonthly(ck)
+      })
+      .then(() => unlock(ck), () => void locks.set(ck, { tried, failed: true, open }))
+    locks.set(ck, { tried, failed: false, open })
+    return { tried, opened }
+  }
+
+  /**
+   * 固定费新记那一笔的幂等键（分类 id → 键和它对着的内容）。**放这儿不放在行上**：
+   * 发出去没等到回话就离开、回来再填同一个数，得是同一个键，后端才认得出是同一笔
+   */
+  const postKeys = new Map<number, { key: string; sig: string }>()
 
   /**
    * 记了一笔 / 改了一笔之后：把**已经缓存过的**几张在后台刷一遍。
@@ -351,6 +390,7 @@ export const useBills = defineStore('bills', () => {
     written.clear()          // 缓存都丢了，「谁写过它」的记录也跟着作废
     errors.value = {}
     monthly.value = {}
+    postKeys.clear()
     statements.value = null
     detail.value = null
   }
@@ -377,13 +417,21 @@ export const useBills = defineStore('bills', () => {
     if (monthly.value.draft) loadMonthly('draft').catch(() => {})
   }
 
-  /** 预热另外两页 + 固定费面板，第一次切过去就不用等 */
+  /**
+   * 预热另外两页 + 固定费面板，第一次切过去就不用等。**已经有缓存的跳过**：屏幕上那张由 ensure
+   * 校正，别的几张进去时也会校正，每进一次账单页全套重取一遍是白跑。
+   * 单子列表照取一次 —— 别人刚出了新的一张，「已出账」要认得出来
+   */
   function warm(): void {
-    for (const key of ['draft', 'current'] as const) run(key).catch(() => {})
-    loadMonthly('draft').catch(() => {})
+    if (!views.value.draft) run('draft').catch(() => {})
+    const ck = cacheKey('current')
+    if (ck === null || !views.value[ck]) run('current').catch(() => {})
+    else loadStatements().catch(() => {})
+    if (!monthly.value.draft) loadMonthly('draft').catch(() => {})
   }
 
   return {
+    locks, settle, postKeys,
     tab, detail, statements, views, monthly, pending, lastError,
     cacheKey, loadStatements, loadMonthly, monthlyWritten, ensure, reload, refreshCached, refreshViews, invalidate, warm,
   }

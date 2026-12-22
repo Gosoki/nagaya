@@ -3,11 +3,15 @@ import { createRouter, createWebHistory } from 'vue-router'
 
 import { getToken, pendingWrites, setUnauthorizedHandler } from 'src/api/client'
 import { i18n } from 'src/i18n'
+import { useLedger } from 'src/stores/ledger'
 import { pendingUi } from 'src/unsaved'
 import { applyUpdateIfReady, entryChanged } from 'src/update'
 
 export const router = createRouter({
   history: createWebHistory(),
+  // 前进后退回到原来那一行，点进新的一页从顶上看起。不写的话浏览器留着上一页的位置：
+  // 流水翻到一半点账单，落在账单的中段
+  scrollBehavior: (_to, _from, saved) => saved ?? { top: 0 },
   routes: [
     { path: '/login', name: 'login', component: () => import('src/pages/LoginPage.vue') },
     {
@@ -17,6 +21,7 @@ export const router = createRouter({
         // D16：PWA 打开的默认页就是「记一笔」，启动即光标就位
         { path: '', name: 'add', component: () => import('src/pages/AddEntryPage.vue') },
         { path: 'entries', name: 'entries', component: () => import('src/pages/EntriesPage.vue') },
+        { path: 'settings', name: 'settings', component: () => import('src/pages/SettingsPage.vue') },
         // 改一笔账 —— 跟「记一笔」同一屏，只是带着 id 进去。
         // 已出账的也能改：钱是全局累计的，差额自己进下一张的「上期结转」
         { path: 'entry/:id', name: 'entry-edit', component: () => import('src/pages/AddEntryPage.vue') },
@@ -74,20 +79,100 @@ const CHUNK_FAILED = /dynamically imported module|Importing a module script fail
  */
 const WRITE_WAIT_MS = 10_000
 
+/** 等在路上的都落地。到点还没有就说一句，返回 false */
+async function settled(): Promise<boolean> {
+  const deadline = Date.now() + WRITE_WAIT_MS
+  while (pendingWrites() + pendingUi() > 0) {
+    if (Date.now() > deadline) {
+      Notify.create({ type: 'warning', message: i18n.global.t('common.waitingWrite') })
+      return false
+    }
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  return true
+}
+
+/** 各页文件的地址。入口脚本里写着所有分包的名字，从那儿抠 */
+async function pageFiles(): Promise<URL[]> {
+  const entry = document.querySelector<HTMLScriptElement>('script[type="module"][src]')!.src
+  const names = (await (await fetch(entry)).text()).match(/[\w-]+\.(?:js|css)/g) ?? []
+  return [...new Set(names)].map((n) => new URL(n, entry))
+}
+
+/** 已经取进缓存的那几个。断网回来、点「重试」都会再调一次 warmPages，别从头再取 */
+const warmed = new Set<string>()
+
+/**
+ * 趁有网把各页的文件先取进 HTTP 缓存（带哈希的 assets 是一年不变的缓存，见后端 spa.py），
+ * 断网时点没打开过的页也打得开。
+ *
+ * **只 fetch，不 import()。** 浏览器会记住一次失败的动态 import，之后怎么点都直接失败，只有整页重开才好 ——
+ * 拿它来预取的话，预取那一下正好断网，人碰都没碰过的那一页就坏了。fetch 失败什么都不留下，
+ * 点到时照常再取；取不到就停，下次再接着取
+ */
+export async function warmPages(): Promise<void> {
+  try {
+    for (const url of await pageFiles()) {
+      if (warmed.has(url.href)) continue
+      const r = await fetch(url)
+      await r.text()          // 读完才算进了缓存
+      if (r.ok) warmed.add(url.href)
+    }
+  } catch {
+    /* 断网了 */
+  }
+}
+
+/**
+ * 整页重开之前，**先把各页的文件绕过缓存重取一遍**。
+ *
+ * WebKit 把取失败的那个文件也记在缓存里，刷新、换地址都还是拿到那次失败 —— 直接重开的话，
+ * 这回连底栏都没有，整个 app 一片白。用 fetch 重取一次才顶得掉。是哪个文件坏的它不说
+ * （报错里没有地址），一共几百 KB，全取一遍。
+ * 取不到＝又断网了，那就别重开：刷出来是浏览器的断网页
+ */
+async function reopen(path: string): Promise<void> {
+  try {
+    await Promise.all((await pageFiles()).map((url) => fetch(url, { cache: 'reload' })))
+  } catch {
+    Notify.create({ type: 'negative', message: i18n.global.t('errors.network') })
+    return
+  }
+  location.replace(path)
+}
+
+/** 这一页打不开，要整页重开才行：说清楚，由人来点 */
+function offerReopen(path: string): void {
+  Notify.create({
+    type: 'warning',
+    timeout: 10_000,
+    multiLine: true,
+    message: i18n.global.t('common.pageFailed'),
+    actions: [
+      {
+        label: i18n.global.t('common.reopen'),
+        color: 'dark',
+        handler: () => void settled().then((ok) => (ok ? reopen(path) : undefined)),
+      },
+    ],
+  })
+}
+
 router.onError((err, to) => {
   if (!CHUNK_FAILED.test(String(err))) return
   void (async () => {
     // **断网和「版本旧了」报的是同一句错**，先问服务器一声：
     //   取不到 → 断网。别刷新：局域网 http 下没有 SW 兜底，刷出来就是浏览器的断网页，
     //            屏幕上没存的输入全丢，「断了网照样能存草稿」那条路也就断了。说一句就好
-    //   入口没变 → 偶发失败，再点一下就行，不刷
+    //   入口没变 → 断网时点过这一页（浏览器记住了那次失败，网回来再点也直接失败，只有整页
+    //            重开才好）。**不替人刷**：当前页没卸载，记到一半的那笔还在屏幕上，一刷就没了
     //   入口变了 → 这一页真是旧版，旧 chunk 已经没了，刷
     const changed = await entryChanged()
     if (changed === null) {
       Notify.create({ type: 'negative', message: i18n.global.t('errors.network') })
       return
     }
-    if (!changed) return
+    if (!changed) return offerReopen(to.fullPath)
     // **先等还在路上的写请求落地。** 导航失败时当前页不会卸载：刚点了「记入账」紧接着点底栏，
     // POST 还在路上就整页重载，账多半已经记上了（后端不因断开而回滚），可「已记下 · 撤销」
     // 那条提示跟着丢了 —— 人以为没记上再记一遍，就是两笔。
@@ -95,27 +180,29 @@ router.onError((err, to) => {
     // 只等写请求的话正好在框底下整页重载，框和填的数一起没了，整页卸载也不跑「这几项没存上」。
     // 还挂着没存上的行就一直不刷，到点说一句。
     // 人已经要离开这一页了，多等这几百毫秒不打断什么（和 update.ts 换新版那条是同一个规矩）
-    const deadline = Date.now() + WRITE_WAIT_MS
-    while (pendingWrites() + pendingUi() > 0) {
-      if (Date.now() > deadline) {
-        Notify.create({ type: 'warning', message: i18n.global.t('common.waitingWrite') })
-        return
-      }
-      await new Promise((r) => setTimeout(r, 100))
-    }
+    if (!(await settled())) return
     try {
-      if (sessionStorage.getItem(RELOADED)) return    // 已经刷过一次还不行，别再刷
+      // 已经刷过一次还不行，别再自动刷
+      if (sessionStorage.getItem(RELOADED)) return offerReopen(to.fullPath)
       sessionStorage.setItem(RELOADED, '1')
     } catch {
       // 存不了就没法防「刷了还是失败」的死循环 —— 那就干脆不自动刷
-      return
+      return offerReopen(to.fullPath)
     }
     // 按**点的那一页**整页打开，不是 reload 当前地址：点了「账单」却落回记一笔，
     // 人得再点一次（applyUpdateIfReady 也是这么换的）
     location.replace(to.fullPath)
   })()
 })
-router.afterEach((to) => {
+/** 流水的搜索词跟着去得了的那几页：点进一笔（或固定费那屏）看看再返回，还是刚才搜的那几笔 */
+const KEEPS_SEARCH = ['entries', 'entry-edit', 'monthly']
+
+router.afterEach((to, _from, failure) => {
+  // 没走成（「改动还没保存」选了「继续改」）：人还在原来那页。往下走的话，
+  // 有新版等着时会照着没去成的地址整页打开，刚说要继续改的就没了
+  if (failure) return
+  // 去了别处、退出登录：再进流水该是全的，换个人登录更不该看到上一位搜的
+  if (!KEEPS_SEARCH.includes(String(to.name))) useLedger().search = ''
   try {
     sessionStorage.removeItem(RELOADED)             // 成功导航过就把标记清掉
   } catch {

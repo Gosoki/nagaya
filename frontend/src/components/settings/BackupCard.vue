@@ -8,76 +8,71 @@
   （设置页上写着「每日自动备份」，而备份代码一行都没有）。
 -->
 <template>
-  <div class="bill-section">
-    <q-item dense class="section-head">
-      <q-item-section>{{ t('backup.title') }}</q-item-section>
-      <q-item-section side>
-        <q-btn
-          dense flat no-caps color="primary" icon="save"
-          :loading="busy"
-          :label="t('backup.now')"
-          @click="runNow"
-        />
-      </q-item-section>
-    </q-item>
-
-    <q-item v-if="st" class="backup-row">
-      <q-item-section>
-        <!-- 出错是**多一行**，不是把别的都藏起来。
-             原来这一行 v-if 一成立，「上次 X · 共 N 份」整条就不渲染了 ——
-             而「最新那份打不开」的时候，人比平时更需要知道上次是哪天、还剩几份 -->
-        <q-item-label v-if="st.error" class="text-negative">
-          {{ statusText(st.error) }}
-        </q-item-label>
-        <!-- 手点「立即备份」失败的原因：挂到之后真备上一份为止（core/backupCard.failureStands）。
-             失败时半成品当场删掉，重探一遍目录照样「能写、没报错」—— 不挂的话卡片立刻回到下面那句灰字，
-             原因只在 6 秒的 toast 里。只在这一屏的组件状态里，不存进后端 -->
-        <q-item-label v-if="failed" class="text-negative">
-          {{ t('backup.lastFailed', { reason: failed.text }) }}
-        </q-item-label>
-        <!-- 「这儿还没有」不是警报是指令：刚把目录指到别处的人做的是对的事，
-             不该被一盏红灯迎接 —— 而按钮就在这一行的右边 -->
-        <q-item-label v-if="!st.last_at && !st.error" class="text-grey-7">
-          {{ t('backup.never') }}
-        </q-item-label>
-        <q-item-label v-if="st.last_at" :class="st.stale ? 'text-warning' : ''">
-          {{ t('backup.last', { at: when(st.last_at) }) }}
-          <span class="text-caption text-grey-6 q-ml-sm">
-            {{ t('backup.count', { n: st.count }) }} · {{ size(st.last_bytes) }}
-            <!-- 「共 N 份」只是数了数文件名，而这一格是**真打开验过**的那一份。
-                 位腐、同步盘传了一半、iCloud 把内容抽走只留占位 —— 名字都还在 -->
-            <q-icon v-if="st.last_ok" name="check" size="14px" class="text-positive" />
-          </span>
-        </q-item-label>
-
-        <q-item-label caption class="path">{{ t('backup.dir') }} {{ st.path }}</q-item-label>
-        <q-item-label caption>
-          {{ st.every_hours ? t('backup.auto', { n: st.every_hours }) : t('backup.autoOff') }}
-        </q-item-label>
-        <!-- 说出来而不是拦住：默认就是同一块盘，而「同一块盘」这件事
-             只有在盘真坏了那天才显出分量，那时候说已经晚了。
-             **目录是人改过的、却还在同一块盘上**就升成警示色：Linux 上 NAS / 外接盘没挂上时，
-             挂载点只是根盘上的一个空目录，备份照样写得进去、状态照样「正常」—— 和默认配置
-             长得一模一样，这一行是唯一的痕迹。只提示，不拦 -->
-        <q-item-label v-if="st.same_disk && st.custom_path" caption class="text-warning">
-          {{ t('backup.sameDiskCustom') }}
-        </q-item-label>
-        <q-item-label v-else-if="st.same_disk" caption class="text-grey-6">
-          {{ t('backup.sameDisk') }}
-        </q-item-label>
-        <!-- data/ 里升级前的快照、恢复时挪走的旧账本：一直不清理（里面可能正是唯一还留着的数据），
-             也一直没人知道它们在。亮出来，删不删由人定 -->
-        <q-item-label v-if="st.stale_copies?.count" caption class="text-grey-6">
-          {{ t('backup.staleCopies', {
-            n: st.stale_copies.count,
-            size: mb(st.stale_copies.bytes),
-            oldest: st.stale_copies.oldest ? st.stale_copies.oldest.slice(0, 10) : '—',
-          }) }}
-        </q-item-label>
-        <!-- 只指路，不写步骤：恢复得在终端做，四步说明摆在手机上占三行还用不上 -->
-        <q-item-label caption class="text-grey-6">{{ t('backup.restore') }}</q-item-label>
-      </q-item-section>
-    </q-item>
+  <div class="backup-row">
+    <div class="row items-center no-wrap head">
+      <div class="col">
+        <template v-if="st">
+          <!-- 出错是**多一行**，不是把别的都藏起来。
+               原来这一行 v-if 一成立，「上次 X · 共 N 份」整条就不渲染了 ——
+               而「最新那份打不开」的时候，人比平时更需要知道上次是哪天、还剩几份 -->
+          <div v-if="st.error" class="text-negative">
+            {{ statusText(st.error) }}
+          </div>
+          <!-- 手点「立即备份」失败的原因：挂到之后真备上一份为止（core/backupCard.failureStands）。
+               失败时半成品当场删掉，重探一遍目录照样「能写、没报错」—— 不挂的话卡片立刻回到下面那句灰字，
+               原因只在 6 秒的 toast 里。只在这一屏的组件状态里，不存进后端 -->
+          <div v-if="failed" class="text-negative">
+            {{ t('backup.lastFailed', { reason: failed.text }) }}
+          </div>
+          <!-- 「这儿还没有」不是警报是指令：刚把目录指到别处的人做的是对的事，
+               不该被一盏红灯迎接 —— 而按钮就在这一行的右边 -->
+          <div v-if="!st.last_at && !st.error" class="text-grey-7">
+            {{ t('backup.never') }}
+          </div>
+          <div v-if="st.last_at" :class="st.stale ? 'text-warning' : ''">
+            {{ t('backup.last', { at: when(st.last_at) }) }}
+            <div class="set-note">
+              {{ t('backup.count', { n: st.count }) }} · {{ size(st.last_bytes) }}
+              <!-- 「共 N 份」只是数了数文件名，而这一格是**真打开验过**的那一份。
+                   位腐、同步盘传了一半、iCloud 把内容抽走只留占位 —— 名字都还在 -->
+              <q-icon v-if="st.last_ok" name="check" size="14px" class="text-positive" />
+            </div>
+          </div>
+        </template>
+      </div>
+      <q-btn
+        outline no-caps color="primary" class="now"
+        :loading="busy"
+        :label="t('backup.now')"
+        @click="runNow"
+      />
+    </div>
+    <div v-if="st" class="set-note lines">
+      <!-- 下面「备份目录」那一格写的就是它时不重复；填的是相对路径才说清楚落在哪儿 -->
+      <div v-if="st.path !== meta.setting('backup_path', '')" class="path">{{ t('backup.dir') }} {{ st.path }}</div>
+      <!-- 说出来而不是拦住：默认就是同一块盘，而「同一块盘」这件事
+           只有在盘真坏了那天才显出分量，那时候说已经晚了。
+           **目录是人改过的、却还在同一块盘上**就升成警示色：Linux 上 NAS / 外接盘没挂上时，
+           挂载点只是根盘上的一个空目录，备份照样写得进去、状态照样「正常」—— 和默认配置
+           长得一模一样，这一行是唯一的痕迹。只提示，不拦 -->
+      <div v-if="st.same_disk && st.custom_path" class="text-warning">
+        {{ t('backup.sameDiskCustom') }}
+      </div>
+      <div v-else-if="st.same_disk">
+        {{ t('backup.sameDisk') }}
+      </div>
+      <!-- data/ 里升级前的快照、恢复时挪走的旧账本：一直不清理（里面可能正是唯一还留着的数据），
+           也一直没人知道它们在。亮出来，删不删由人定 -->
+      <div v-if="st.stale_copies?.count">
+        {{ t('backup.staleCopies', {
+          n: st.stale_copies.count,
+          size: mb(st.stale_copies.bytes),
+          oldest: st.stale_copies.oldest ? shortDate(st.stale_copies.oldest.slice(0, 10)) : '—',
+        }) }}
+      </div>
+      <!-- 只指路，不写步骤：恢复得在终端做，四步说明摆在手机上占三行还用不上 -->
+      <div>{{ t('backup.restore') }}</div>
+    </div>
   </div>
 </template>
 
@@ -89,6 +84,7 @@ import { useI18n } from 'vue-i18n'
 import { api, errorText } from 'src/api/client'
 import type { BackupMade, BackupStatus } from 'src/api/types'
 import { alertOf, failureStands } from 'src/core/backupCard'
+import { shortDate } from 'src/date'
 import { useMeta } from 'src/stores/meta'
 
 const { t, te } = useI18n()
@@ -110,7 +106,7 @@ async function load() {
     return
   }
   if (failed.value && !failureStands(failed.value.lastName, st.value)) failed.value = null
-  // 底栏「更多」上那个红点跟着这一屏一起重探：点了「立即备份」修好了，红点当场就该灭。
+  // 底栏「设置」上那个红点跟着这一屏一起重探：点了「立即备份」修好了，红点当场就该灭。
   // 拿刚探到的状态现算，不再另问一次 /api/backup/alert（那一问在后端又是一整遍探目录）
   meta.backupAlert = alertOf(st.value)
 }
@@ -132,18 +128,24 @@ async function runNow() {
 
 /** 后端给的是错误码，文案在这边查。查不到就把码本身显出来，总比空白强 */
 function statusText(code: string): string {
+  // 状态里只有码、没有当时的原因，errors 里那句会在冒号后面空着
+  if (code === 'backup_failed') return t('backup.failedBefore')
   const key = `errors.${code}`
   return te(key) ? t(key) : code
 }
 
-const when = (iso: string) => iso.replace('T', ' ').slice(5, 16)
+const when = (iso: string) => `${shortDate(iso.slice(0, 10))} ${iso.slice(11, 16)}`
 const size = (n: number | null) => (n === null ? '' : `${Math.round(n / 1024).toLocaleString()} KB`)
 /** 旧账本副本一份就是整本账（几 MB），按 MB 说 */
 const mb = (n: number) => `${(n / 1_048_576).toFixed(1)} MB`
 </script>
 
 <style scoped>
-.backup-row { padding-top: 4px; padding-bottom: 12px; }
+.backup-row { padding: 12px 16px; border-bottom: 1px solid var(--nagaya-line); }
+.head { gap: 12px; font-size: var(--nagaya-fs-body); }
+.now { min-height: 40px; padding: 0 14px; }
+.lines { margin-top: 8px; }
+.lines > div + div { margin-top: 4px; }
 /* 路径可能很长（同步盘那种），让它换行而不是把这一行撑破 */
 .path { word-break: break-all; }
 </style>

@@ -40,7 +40,8 @@ export function useSavedNotice() {
     return e.kind === 'income' ? t('entry.savedReceiver', { name }) : t('entry.savedPayer', { name })
   }
 
-  function notifySaved(saved: Entry): void {
+  /** onUndone：撤销成功之后再做的事（记一笔那屏把内容放回表单） */
+  function notifySaved(saved: Entry, onUndone?: () => void): void {
     // 和流水同一套名字：备注 → 「替 Kan 买」→ 分类 → 类型
     const what = labelOf(saved)
     $q.notify({
@@ -54,6 +55,7 @@ export function useSavedNotice() {
           handler: async () => {
             try {
               await ledger.remove(saved)
+              onUndone?.()
               $q.notify({ type: 'info', message: t('entry.undone'), timeout: 1500 })
             } catch (e) {
               $q.notify({ type: 'negative', message: errorText(e) })

@@ -16,19 +16,19 @@
   <div ref="rootEl">
     <!-- 列头：比例 / 调整 / 应担 三件事摆在一排，一眼看得出它们的关系。
          调整额原来藏在下面一个折叠里，看不见它是加在比例结果之上的 -->
-    <div class="head-row text-caption text-grey-6">
+    <div class="head-row text-grey-6">
       <div />
       <!-- 比例那格是块居中的药丸，不是右对齐的数字，表头跟着它居中 -->
       <div class="text-center">{{ t('split.weight') }}</div>
       <div class="text-right">{{ t('split.adjustment') }}</div>
-      <div class="text-right">{{ t('split.share') }}</div>
+      <div class="text-right">{{ income ? t('split.shareIn') : t('split.share') }}</div>
     </div>
 
     <div
       v-for="m in members"
       :key="m.id"
       class="member-row"
-      :class="{ out: weightOf(m.id) === 0 }"
+      :class="{ out: isOut(m.id) }"
     >
       <!-- 点**头像**＝这个人这笔不参与（比例设 0），再点一下恢复。
            「谁没在」是改分摊时最常做的事，不该还要先点开比例再选一次。
@@ -40,16 +40,14 @@
         <button
           class="avatar-btn"
           type="button"
-          :aria-pressed="weightOf(m.id) === 0"
+          :aria-pressed="isOut(m.id)"
           :aria-label="`${m.display_name}：${t('split.excludeHint')}`"
           :title="t('split.excludeHint')"
           @click="toggleOut(m.id)"
         >
           <MemberAvatar :member-id="m.id" />
         </button>
-        <div class="col column items-start" style="min-width: 0">
-          <div class="name ellipsis">{{ m.display_name }}</div>
-        </div>
+        <div class="name ellipsis">{{ m.display_name }}</div>
       </div>
 
       <!--
@@ -93,7 +91,7 @@
             tabindex="-1"
             class="tick"
             :class="{ on: weightOf(m.id) === n }"
-            @click="pick(m.id, n)"
+            @click.stop="pick(m.id, n)"
           >
             {{ n }}
           </button>
@@ -120,7 +118,9 @@
             :aria-pressed="adjNeg(m.id)"
             :aria-label="t('split.negative')"
             @click="flipAdj(m.id)"
-          />
+          >
+            <span />
+          </button>
           <input
             class="num-input"
             :class="{ neg: adjNeg(m.id) }"
@@ -131,33 +131,35 @@
             :value="adjDisplay(m.id)"
             @input="onAdjInput(m.id, $event)"
             @compositionend="onAdjInput(m.id, $event)"
+            @blur="tidyAdj(m.id)"
           />
         </div>
 
       <!-- 这一格问的是「他该出多少」，所以三种答案各说各的话：
-             不参与  比例 0 —— 答案不是 ¥0（那是个**看起来算过了**的数字），
+             不参与  比例 0、也没有调整额 —— 答案不是 ¥0（那是个**看起来算过了**的数字），
                      是「这笔没他的份」。小字原来挂在名字底下，那一列窄，会折行
              —       还没填金额，根本没得算。固定费那一屏一排 ¥0 看着就像坏了
              ¥n      正常 -->
       <div
         class="share-col"
         :class="{
-          'text-grey-5': !amount || (preview?.[String(m.id)] ?? 0) === 0,
-          excluded: weightOf(m.id) === 0,
+          'text-grey-5': !isOut(m.id) && (!amount || (preview?.[String(m.id)] ?? 0) === 0),
+          excluded: isOut(m.id),
+          long: shareText(m.id).length >= 8,
+          longer: shareText(m.id).length >= 10,
         }"
       >
-        {{ weightOf(m.id) === 0 ? t('split.excluded') : amount ? formatYen(preview?.[String(m.id)] ?? 0) : '—' }}
+        {{ shareText(m.id) }}
       </div>
     </div>
 
-    <q-separator class="q-my-sm" />
-
-    <div class="row items-center total-bar">
+    <!-- 合计只在对不上时说。对得上是常态，天天摆着「合计 ＝ 上面那个大数」没有人看 -->
+    <div v-if="amount && !balanced" class="row items-center total-bar">
       <div class="text-grey-7">{{ t('split.total') }}</div>
       <q-space />
-      <div :class="!amount ? 'text-grey-5' : balanced ? 'text-grey-8' : 'text-negative text-weight-medium'">
-        {{ amount ? formatYen(previewTotal) : '—' }}
-        <span v-if="amount && !balanced">（{{ t('split.diff') }} {{ formatYen(amount - previewTotal) }}）</span>
+      <div class="text-negative text-weight-medium">
+        {{ yen(previewTotal) }}
+        <span>（{{ t('split.diff') }} {{ yen(amount - previewTotal) }}）</span>
       </div>
     </div>
     <div v-if="error" class="text-negative text-caption q-mt-xs">{{ error }}</div>
@@ -178,7 +180,7 @@ import MemberAvatar from 'src/components/MemberAvatar.vue'
 import { awaySeed, seedResets } from 'src/core/away'
 import { SplitError, split } from 'src/core/split'
 import { seedToRatio } from 'src/core/seed'
-import { digitsOf, toHalfWidth } from 'src/digits'
+import { digitsOf, group, regroupInput, toHalfWidth } from 'src/digits'
 import { formatYen } from 'src/i18n'
 import { useMeta } from 'src/stores/meta'
 
@@ -203,20 +205,29 @@ const props = defineProps<{
    */
   away?: string[] | null
   /**
-   * 这笔账的 id。只在「余数归谁 ＝ 逐笔轮转」时才用得上 —— 后端的轮转依据是
-   * `entry.id`，不给的话这边恒为 0，除不尽的每一笔（三个人分摊里大多数）
-   * 预览和落库指的就不是同一个人。改已有的账时 id 是已知的，先把这一半补上；
-   * 新记的那一笔在保存之前没有 id，那 1 円归谁只能以后端为准。
+   * 「余数归谁 ＝ 逐笔轮转」时这一笔的轮转种子，后端记账时挑好的（core/rotate）。改已有的账照它算，
+   * 预览和落库指的是同一个人；**新记的还没有，不传** —— 那 1 円归谁只能以后端为准
    */
-  entryId?: number | null
+  rotateSeed?: number | null
+  /**
+   * 收入。库里存负数，屏上按正数说：每人的数、调整额的符号一起反过来显示和写入 ——
+   * 「甘 +500」＝ 甘多分到 500。存的语义不变（还是加在他那份负数上的 −500）
+   */
+  income?: boolean
+  /**
+   * 上次调过的那份（切去转账又切回来、换页又回来）。给了就从它起步、当作已经动过。
+   * 只在挂上来那一刻看
+   */
+  initial?: Record<string, unknown> | null
 }>()
 const emit = defineEmits<{
   /**
    * 用户动过分摊 → 往上抛显式规则；没动过则抛 null，交给后端用默认值。
    * 顺带抛出差额：合计/差额要在**固定操作栏**里常驻（SPEC §7.4），
    * 光放在这个面板底部的话，人多了就滚到屏幕外去了。
+   * `shown` 是预览此刻用的那条，动没动过都给：改旧账照它存（所见即所存），离家提示也看它
    */
-  change: [rule: Record<string, unknown> | null, valid: boolean, diff: number]
+  change: [rule: Record<string, unknown> | null, valid: boolean, diff: number, shown: Record<string, unknown>]
 }>()
 
 const { t } = useI18n()
@@ -249,7 +260,18 @@ function resetWeights() {
   lastNonZero.value = {}
   lastAdj.value = {}
 }
-resetWeights()
+
+/** 换上一套调过的比例和调整额：只留现在这几个人的，新来的人算 1 */
+function adopt(w: Record<string, number>, adj: Record<string, number>) {
+  const keys = props.members.map((m) => String(m.id))
+  weights.value = Object.fromEntries(keys.map((k) => [k, w[k] ?? 1]))
+  adjustments.value = Object.fromEntries(keys.filter((k) => adj[k]).map((k) => [k, adj[k]!]))
+}
+
+if (props.initial) {
+  touched.value = true
+  adopt(props.initial.weights as Record<string, number>, props.initial.adjustments as Record<string, number>)
+} else resetWeights()
 /**
  * 参与人变了。
  *
@@ -268,11 +290,7 @@ watch(
       resetWeights()
       return
     }
-    const keys = props.members.map((m) => String(m.id))
-    weights.value = Object.fromEntries(keys.map((k) => [k, weights.value[k] ?? 1]))
-    adjustments.value = Object.fromEntries(
-      keys.filter((k) => adjustments.value[k]).map((k) => [k, adjustments.value[k]!]),
-    )
+    adopt(weights.value, adjustments.value)
   },
 )
 // 换了分类 → 换一套默认规则重来。touched 一并清掉，否则会把上一个分类的规则带过去。
@@ -325,7 +343,7 @@ const preview = computed<Record<string, number> | null>(() => {
     return split(rule.value as never, props.amount, {
       order: order.value,
       payer: props.payerId === null ? null : String(props.payerId),
-      rotateSeed: props.entryId ?? 0,
+      rotateSeed: props.rotateSeed ?? 0,
     })
   } catch (e) {
     // 权重全 0 时不另外红一行「没人参与分摊」：底下的合计已经把缺口报出来了，
@@ -341,19 +359,15 @@ const preview = computed<Record<string, number> | null>(() => {
 /**
  * 这一笔的余数**这边算不出来**。
  *
- * 「余数归谁 ＝ 逐笔轮转」时，后端的轮转依据是 `entry.id`（SPEC §4.1），
- * 而新记的那一笔在保存之前还没有 id —— 这边只能拿 0 去算，实测三个人分摊时
- * 三次里有两次会指错人（多担 1 円的那个）。改已有的账没这问题：id 是已知的，
- * 上面已经透传进去了。
+ * 「余数归谁 ＝ 逐笔轮转」时，那 1 円给到现在零头担得最少的人，要看整本账才知道，
+ * 由后端在存的那一刻挑 —— 新记的这一笔这边只能拿 0 去算，会指错人。改已有的账没这问题，种子传进来了。
  *
  * 判据不靠猜「除不尽没有」：换个 seed 再算一遍，结果变了就说明这一笔的余数
- * 确实取决于 id —— 有权重和调整额掺进来时，「除得尽除不尽」根本不是一句话说得清的。
- *
- * 这么做而不是改轮转依据：改了就等于改 SPEC，而且同一天记的几笔会把 1 円
- * 都给同一个人（逐笔退化成逐日）。为 1 円动那个不值，**但也不能装作知道**。
+ * 确实取决于它 —— 有权重和调整额掺进来时，「除得尽除不尽」根本不是一句话说得清的。
+ * **为 1 円去多取一趟不值，但也不能装作知道**：下面写一句。
  */
 const rotateUnknown = computed(() => {
-  if (props.entryId != null || !props.amount) return false
+  if (props.rotateSeed != null || !props.amount) return false
   if ((rule.value as { remainder_to?: string }).remainder_to !== 'rotate') return false
   const opts = { order: order.value, payer: props.payerId === null ? null : String(props.payerId) }
   try {
@@ -380,10 +394,20 @@ const balanced = computed(() => !props.amount || previewTotal.value === props.am
 watch(
   [rule, () => props.amount, touched, balanced],
   () => {
-    emit('change', touched.value ? rule.value : null, balanced.value, props.amount - previewTotal.value)
+    emit('change', touched.value ? rule.value : null, balanced.value, props.amount - previewTotal.value, rule.value)
   },
   { immediate: true, deep: true },
 )
+
+/** 收入在屏上按正数说（见 props.income）：库里的数和屏上的数差一个符号 */
+const sign = props.income ? -1 : 1
+const yen = (n: number) => formatYen(sign * n)
+
+/** 应担那一格写什么。太长的靠字号缩（.long / .longer），金额不许截、不许折行 */
+function shareText(id: number): string {
+  if (isOut(id)) return t('split.excluded')
+  return props.amount ? yen(preview.value?.[String(id)] ?? 0) : '—'
+}
 
 /**
  * 比例可选的档位。
@@ -426,7 +450,7 @@ function disarm() {
 }
 onBeforeUnmount(disarm)
 
-/** 点某一格＝直接拨到它，拨完这一下就算选完了，收回去 */
+/** 点某一格＝直接拨到它，拨完这一下就算选完了，收回去（模板里要拦冒泡：外层轮子的点击会又把它点亮） */
 function pick(id: number, n: number) {
   setWeight(id, n)
   syncWheels()
@@ -510,6 +534,8 @@ function onRoll(id: number, e: Event) {
 }
 
 const weightOf = (id: number) => weights.value[String(id)] ?? 0
+/** 这笔没他的份。**比例 0 但有调整额的不算**：他实际要出那笔调整额，得如实写出来 */
+const isOut = (id: number) => weightOf(id) === 0 && !adjustments.value[String(id)]
 
 function setWeight(id: number, n: number) {
   touched.value = true
@@ -527,10 +553,10 @@ function setWeight(id: number, n: number) {
 function toggleOut(id: number) {
   const key = String(id)
   const now = weightOf(id)
-  if (now === 0) {
+  if (isOut(id)) {
     setWeight(id, lastNonZero.value[key] ?? 1)
     const back = lastAdj.value[key]
-    if (back) write(id, String(back))
+    if (back) write(id, String(sign * back))
   } else {
     lastNonZero.value = { ...lastNonZero.value, [key]: now }
     const adj = adjustments.value[key]
@@ -541,35 +567,34 @@ function toggleOut(id: number) {
 }
 
 function normalize(raw: string): { text: string; value: number } {
-  // 减号**出现在哪儿都算负的**，不只是开头。
-  // 按完「±」框里是个光秃秃的「-」，这时候点一下输入框，光标很可能落在它左边
-  // （数字是右对齐的，点中间就等于点到了减号前面），接着打出来的是「1500-」——
-  // 只认开头的话这一笔就成了正数，而屏幕上那个减号还在，看着像是生效了。
-  // 减号会出现在这个框里只有一个原因：人想要负数。
-  const half = toHalfWidth(raw)
-  const neg = half.includes('-')
-  const d = digitsOf(half)
-  const n = d ? Number(d) : 0
-  const sign = neg ? '-' : ''
-  return { text: d ? sign + n.toLocaleString('en-US') : sign, value: neg ? -n : n }
+  const neg = raw.startsWith('-')
+  const n = Number(digitsOf(raw)) || 0
+  return { text: (neg ? '-' : '') + group(digitsOf(raw)), value: neg ? -n : n }
 }
 
 function onAdjInput(id: number, e: Event) {
   // 框里打进来的没有符号（符号在旁边那个按钮上），所以要把当前的符号接回去。
   // 硬件键盘直接打了减号的也算 —— 那条路上的人不会去点按钮
   if ((e as InputEvent).isComposing) return      // 输入法拼字中，等 compositionend
-  const raw = toHalfWidth((e.target as HTMLInputElement).value)
-  write(id, (adjNeg(id) || raw.includes('-') ? '-' : '') + raw)
+  const neg = adjNeg(id) || toHalfWidth((e.target as HTMLInputElement).value).includes('-')
+  write(id, (neg ? '-' : '') + regroupInput(e, adjDisplay(id)).text)
 }
 
-/** 把一串原文（可能带前导减号）落进 typing 和 adjustments */
+/** 离开这一格：删掉首位后留着的「000」「0,500」整理成标准写法 */
+function tidyAdj(id: number) {
+  const { text, value } = normalize(adjText(id))
+  const tidy = (text.startsWith('-') ? '-' : '') + (value ? Math.abs(value).toLocaleString('en-US') : '')
+  if (tidy !== text) typing.value = { ...typing.value, [`a${id}`]: tidy }
+}
+
+/** 把一串原文（**屏上的符号**，可能带前导减号）落进 typing 和 adjustments */
 function write(id: number, raw: string) {
   touched.value = true
   const { text, value } = normalize(raw)
   typing.value = { ...typing.value, [`a${id}`]: text }
   const next = { ...adjustments.value }
   if (value === 0) delete next[String(id)]
-  else next[String(id)] = value
+  else next[String(id)] = sign * value
   adjustments.value = next
 }
 
@@ -588,7 +613,7 @@ function adjText(id: number): string {
   const held = typing.value[`a${id}`]
   if (held !== undefined) return held
   const v = adjustments.value[String(id)]
-  return v ? v.toLocaleString('en-US') : ''
+  return v ? (sign * v).toLocaleString('en-US') : ''
 }
 
 /** 框里显示的：**只有数值，没有符号** */
@@ -598,21 +623,17 @@ const adjNeg = (id: number) => adjText(id).startsWith('-')
 
 /** 父组件切完分类想恢复默认时调它 */
 defineExpose({
-  /** 预览此刻用的那条规则（不管动没动过）。改一笔旧账时照它存，所见即所存 */
-  currentRule: () => rule.value,
   reset() {
     touched.value = false
     resetWeights()
   },
-  /**
-   * 轮子重新对准当前比例。
-   *
-   * **给「挂载时整棵树是 display:none」那条路用的**：那种时候元素没有滚动盒，
-   * 写 scrollLeft 会被浏览器静默丢掉，等显示出来轮子停在第一格（写着 0），
-   * 而右边的应担仍是正常三等分 —— 屏幕上两个数字互相打脸。
-   * 之后既不改比例也不增减人，那个 watch 不会再响，只能由父组件补这一刀。
-   */
-  sync: syncWheels,
+  /** 把这个人加回来，别人调好的不动。没动过的不用管（起步规则自己会重来），本来就不算他的分法也不动 */
+  include(id: number) {
+    if (!touched.value || !isOut(id)) return
+    const keys = props.members.map((m) => String(m.id))
+    const w = lastNonZero.value[String(id)] ?? seedToRatio(props.seedRule ?? null, keys).weights[String(id)]
+    if (w) setWeight(id, w)
+  },
 })
 </script>
 
@@ -637,10 +658,8 @@ defineExpose({
   column-gap: 2px;
 }
 .head-row {
-  padding-bottom: 4px;
-  margin-bottom: 2px;
-  border-bottom: 1px solid var(--nagaya-line);   /* 把表头和它管的那几列绑在一起 */
-  font-size: 11px;
+  padding: 8px 0 2px;
+  font-size: 12px;
   letter-spacing: 0.04em;
 }
 .name-col {
@@ -672,27 +691,34 @@ defineExpose({
   align-items: center;
   padding-left: 2px;
 }
-/* 正负开关。默认是灰色的「＋」—— 不点它这一格就是加的，这是常态；
+/* 正负开关：手指点得到的是 28 × 44，看得见的是里面那颗 24 的圆（span）。
+   往左借 4px，右边的数字框一点不让。默认是灰色的「＋」—— 不点它这一格就是加的，这是常态；
    点一下翻成一颗红圆点「−」，那一格是减的。
    两个状态各自印着**当前**是什么，不是印着「点我会变成什么」 */
 .sign {
-  position: relative;
-  flex: 0 0 24px;            /* 不让 flex 把它抻成椭圆 */
-  width: 24px;
-  height: 24px;
+  flex: 0 0 28px;
+  height: 44px;
+  margin-left: -4px;
   padding: 0;
   border: none;
-  border-radius: 50%;
   background: transparent;
-  color: var(--nagaya-ink-4);
+  display: grid;
+  place-items: center;
   cursor: pointer;
+}
+.sign span {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: var(--nagaya-ink-4);
   transition: background 0.12s, color 0.12s;
 }
 /* ＋ 和 − 是两道 CSS 画的杠，不是字 ——
    字体里的「−」挂在数学轴上，比圆心高一点点，套进圆里就是歪的；
    两道杠用 inset:0 + margin:auto 居中，是几何正中，换字体也不会跑 */
-.sign::before,
-.sign::after {
+.sign span::before,
+.sign span::after {
   content: '';
   position: absolute;
   inset: 0;
@@ -700,24 +726,35 @@ defineExpose({
   border-radius: 1px;
   background: currentColor;
 }
-.sign::before { width: 11px; height: 2px; }   /* 横杠：两个状态都在 */
-.sign::after { width: 2px; height: 11px; }    /* 竖杠：只有「＋」有 */
-.sign.on {
+.sign span::before { width: 11px; height: 2px; }   /* 横杠：两个状态都在 */
+.sign span::after { width: 2px; height: 11px; }    /* 竖杠：只有「＋」有 */
+.sign.on span {
   background: var(--nagaya-neg);
-  color: #fff;
+  color: var(--nagaya-on-fill);
 }
 /* 深色下 --nagaya-neg 是给「字」提亮过的浅红，白杠压在上面发虚：杠改用卡片底色 */
-html.dark .sign.on { color: var(--nagaya-surface); }
-.sign.on::after { display: none; }
-.share-col { text-align: right; font-variant-numeric: tabular-nums; font-size: 15px; }
+html.dark .sign.on span { color: var(--nagaya-surface); }
+.sign.on span::after { display: none; }
+/* 金额一个字都不许截，也不许折行：放不下就缩一号 */
+/* flex-end 不用 text-align：再长也是往左边的空里伸，不顶出卡片右边 */
+.share-col { display: flex; justify-content: flex-end; padding-left: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 15px; }
+.share-col.long { font-size: 14px; }
+.share-col.longer { font-size: 12px; }
 
 .member-row { min-height: 52px; }
 /* 权重 0 ＝ 这个人这笔不参与。整行压灰，1:1:0 一眼就认得出来 */
-.member-row.out .name,
-.member-row.out .share-col { color: var(--nagaya-ink-4); }
+.member-row.out .name { color: var(--nagaya-ink-4); }
+.member-row.out .share-col { color: var(--nagaya-ink-3); }     /* 「不参与」是要读的字，淡不得 */
 .member-row.out .name { text-decoration: line-through; }
 .member-row.out .q-avatar { opacity: 0.4; }
-.name { font-size: var(--nagaya-fs-body); }
+/* 名字那列只剩 40 来像素，四个字就截了。比例轮子没激活时只露中间一格，左边空着 28px ——
+   借给名字用；轮子亮起来要露出左右两格，那一刻收回来 */
+.name {
+  max-width: calc(100% - 38px + 28px);     /* 38 ＝ 头像和它右边的空 */
+  flex: 0 0 auto;
+  font-size: var(--nagaya-fs-body);
+}
+.member-row:has(.wheel.live) .name { max-width: calc(100% - 38px); }
 /* 「不参与」占的是应担那一格：比数字小一号，一眼看得出它不是钱 */
 .excluded {
   font-size: 12px;
@@ -843,5 +880,10 @@ html.dark .sign.on { color: var(--nagaya-surface); }
   background: color-mix(in srgb, var(--nagaya-neg) 10%, transparent);
 }
 
-.total-bar { font-size: 15px; }
+.total-bar {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--nagaya-line);
+  font-size: 15px;
+}
 </style>

@@ -17,22 +17,28 @@
     <!-- 记新账时这条在固定顶栏里（布局画的，见 AddTabs）。改一笔已有的账时
          顶栏不画它 —— 那一屏顶上站着返回条，类型就在这儿选，没有备忘那一格 -->
     <q-btn-toggle
-      v-if="editingId !== null"
+      v-if="loaded"
       v-model="kind"
       spread no-caps unelevated
       :toggle-color="kindPalette"
       class="kind-toggle"
       :options="kindOptions"
+      :inert="patching"
     />
 
     <!-- 备忘和「支出/收入/转账」同一级：不随某一笔账走的事（水费隔月收、
          备用钥匙在哪）写在这儿。它不是一种账，所以选中时是中性灰，
          不借用任何一种记账类型的颜色 -->
     <MemoPanel v-if="showMemo" />
-    <!-- 表单用 v-show 不用 v-if：**v-if 会把 SplitEditor 整个卸载**，
-         它内部的比例和调整额跟着没了 —— 去备忘看一眼「水费隔月收」再回来，
-         刚调好的「Zen 少担 500」会悄悄变回均分，屏幕上一个字都不说 -->
-    <div v-show="!showMemo" class="form-pane">
+    <!-- 改旧账：那笔还没取到之前只画个样子。原来先露出一张能打字的 ¥0 空表单，
+         慢网下打进去的字等数据一到就被冲掉 -->
+    <div v-if="!ready" class="card q-pa-md" aria-busy="true">
+      <q-skeleton type="text" width="40%" height="28px" />
+      <q-skeleton class="q-mx-auto q-my-md" width="45%" height="46px" />
+      <q-skeleton v-for="i in 3" :key="i" class="q-mt-md" height="36px" />
+    </div>
+    <!-- 表单用 v-show 不用 v-if：去备忘看一眼「水费隔月收」再回来，填的都得在 -->
+    <div v-else v-show="!showMemo" class="form-pane" :inert="patching">
 
     <!-- 两张卡片：上面一张是「这笔是什么」（备注、日期、金额、分类），
          下面一张是「谁出的钱、怎么分」。 -->
@@ -40,24 +46,26 @@
     <!-- 备注和日期摆在最上面：它们是「这笔是什么、哪天的」，
          先交代清楚再填钱，比夹在中间容易被忽略强 -->
     <div class="q-px-md">
-      <div class="row items-center q-gutter-sm field top-field">
+      <div class="row items-center no-wrap field">
         <q-input
           v-model="title"
           dense borderless
           class="col"
           :placeholder="isHelpBuy ? t('entry.helpTitle') : t('entry.title')"
           maxlength="40"
+          enterkeyhint="done"
+          @keydown.enter="onEnter"
         />
         <q-btn dense flat no-caps icon="event" :label="dateLabel" class="text-grey-7 date-btn">
-          <q-popup-proxy cover transition-show="scale">
-            <div class="date-pop">
+          <q-popup-proxy ref="datePop" cover transition-show="scale">
+            <div class="date-pop" @click="onDateTap">
               <!-- no-unset：点一下已经选中的那天，q-date 默认是「取消选择」→ 发 null，
                    日期标签当场 null.slice 抛错，整页渲染成空白 -->
               <q-date v-model="date" mask="YYYY-MM-DD" today-btn minimal no-unset :options="dateAllowed" />
               <!-- 已出过账的日期选不了：那张单子锁着，记进去也不会出现在上面，
                    只会让人以为补上了。要补记就写在备注里 -->
               <div v-if="minDate && editingId === null" class="text-caption text-grey-7 q-pa-sm date-hint">
-                {{ t('entry.dateLocked', { date: minDate }) }}
+                {{ t('entry.dateLocked', { date: shortDate(minDate) }) }}
               </div>
             </div>
           </q-popup-proxy>
@@ -71,7 +79,10 @@
       {{ t('entry.editBilled', { label: billedLabel }) }}
     </q-banner>
 
-    <AmountInput ref="amountEl" v-model="amount" :color="`var(--nagaya-kind-${kind})`" />
+    <div v-if="restored" class="restored">
+      {{ t('entry.resumed') }} · <button type="button" @click="clearForm">{{ t('entry.clearForm') }}</button>
+    </div>
+    <AmountInput ref="amountEl" v-model="amount" :color="`var(--nagaya-kind-${kind})`" @keydown.enter="onEnter" />
 
     <!-- 分类：大色块网格，一点即选。只有支出分类；收入和转账都没有 -->
     <div
@@ -109,7 +120,7 @@
         <q-space />
         <q-toggle v-model="helpBuy" class="help-toggle" :color="kindPalette" :aria-label="t('entry.helpBuy')" />
       </div>
-      <div class="row items-center field">
+      <div class="row items-center field" :class="{ miss: flagged === 'payer' }">
         <div class="col-auto text-grey-7 label">
           {{ kind === 'income' ? t('entry.receiver') : t('entry.payer') }}
         </div>
@@ -117,7 +128,7 @@
         <MemberPicker v-model="payerId" :members="payerChoices" />
       </div>
 
-      <div v-if="kind === 'settlement'" class="row items-center field">
+      <div v-if="kind === 'settlement'" class="row items-center field" :class="{ miss: flagged === 'to' }">
         <div class="col-auto text-grey-7 label">{{ isHelpBuy ? t('entry.helpFor') : t('entry.to') }}</div>
         <q-space />
         <MemberPicker v-model="toMemberId" :members="toChoices" />
@@ -128,24 +139,37 @@
       <!-- 不做折叠：日常网格只剩三个按钮之后竖向空间够用，
            每人分多少一直摆在那儿，比藏在一个要点开的抽屉里踏实。
            折起来的那个抽屉还带个没用的摘要行（「Go / Kan / Zen」），白占一行 -->
-      <div v-if="kind !== 'settlement'" class="q-mt-sm split-panel">
+      <div v-if="kind !== 'settlement'" class="split-panel">
+        <!-- 支出、收入各是各的一份（key），切走再切回来从自己上次调过的起步 -->
         <SplitEditor
+          :key="`${kind}-${fills}`"
           ref="splitEl"
           :amount="signedAmount"
           :members="splitMembers"
           :payer-id="payerId"
           :seed-rule="seedRule"
           :away="awayIds"
-          :entry-id="editingId"
+          :rotate-seed="editingId === null ? null : loaded?.rotate_seed"
+          :income="kind === 'income'"
+          :initial="splits[kind]"
           @change="onSplitChange"
         />
         <!-- 离家模式默认剔了谁，说出来：分摊里他是「不参与」，不写一句的话看着像是谁误点的 -->
-        <div v-if="awayHinted.length" class="away-hint row items-center no-wrap">
-          <q-icon name="luggage" size="14px" class="q-mr-xs" />
-          <span>{{ t('entry.awayHint', { names: awayHinted.map((m) => m.display_name).join('、') }) }}</span>
-        </div>
+        <AwayHint
+          v-if="awayHere.length"
+          :members="awayHere"
+          :weights="(shown?.weights as Record<string, number>) ?? {}"
+          :adjustments="(shown?.adjustments as Record<string, number>) ?? {}"
+          :payer-id="payerId"
+          :date="date"
+          :today="today"
+          @back="onBack"
+        />
       </div>
     </div>
+
+    <TaxCalc />
+    <EntryHistory v-if="editingId !== null" :entry-id="editingId" />
 
     <!--
       金额没填就按了「记入账」—— 别让它变成一次没反应的点击。
@@ -154,19 +178,14 @@
       点了就在这儿补金额和备注，填完直接记账。不然人得先滚回屏幕上半部
       那个大数字框，而拇指正好在屏幕底下。
     -->
-    <q-dialog v-model="asking" @hide="onAskHide">
+    <q-dialog v-model="asking">
       <q-card style="width: 92vw; max-width: 360px">
         <q-card-section class="text-subtitle1">{{ t('entry.needAmount') }}</q-card-section>
         <q-card-section class="q-pt-none">
-          <q-input
-            ref="askAmountEl"
+          <AmountInput
             v-model="askAmount"
-            type="text"
-            inputmode="numeric"
             autofocus
-            :prefix="locale === 'ja' ? undefined : t('common.currency')"
-            :suffix="locale === 'ja' ? t('common.currency') : undefined"
-            :label="t('entry.amountLabel')"
+            :color="`var(--nagaya-kind-${kind})`"
             @keydown.enter="isSubmitEnter($event) && confirmAsk()"
           />
           <q-input
@@ -184,8 +203,8 @@
             unelevated
             no-caps
             :color="kindPalette"
-            :disable="askValue <= 0"
-            :label="t('entry.record')"
+            :disable="askAmount <= 0"
+            :label="editingId === null ? t('entry.record') : t('entry.save')"
             @click="confirmAsk"
           />
         </q-card-actions>
@@ -203,9 +222,9 @@
          操作条整条沉进底栏 —— 头一次进应用正好撞上。放进底栏，位置由布局定，
          也不用再和它叠 1px 防发丝缝 -->
     <Teleport defer to=".footer-slot">
-    <div v-show="!showMemo" class="actions">
+    <div v-show="!showMemo" class="actions" :inert="patching">
       <div v-if="kind !== 'settlement' && splitDiff !== 0 && amount > 0" class="diff-line text-negative">
-        {{ t('split.notBalanced', { n: formatYen(splitDiff) }) }}
+        {{ t('split.notBalanced', { n: formatYen(Math.abs(splitDiff)) }) }}
       </div>
       <div class="row">
       <q-btn
@@ -215,7 +234,6 @@
         no-caps
         unelevated
         :class="{ 'looks-off': !canSave }"
-        :disable="!readyExceptAmount"
         :loading="busy"
         :label="editingId === null ? t('entry.record') : t('entry.save')"
         @click="onPrimary"
@@ -255,29 +273,36 @@ function coldTouchLaunch(): boolean {
 </script>
 
 <script setup lang="ts">
-import { useQuasar } from 'quasar'
+import { useQuasar, type DialogChainObject, type QPopupProxy } from 'quasar'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
 import { ApiError, api, errorText } from 'src/api/client'
-import { jstDateOf, todayJst } from 'src/date'
+import { askTo, askToLose } from 'src/composables/askButtons'
+import { jstDateOf, shortDate, todayJst } from 'src/date'
 import { newClientKey } from 'src/clientKey'
-import { digitsOf } from 'src/digits'
 import { isSubmitEnter } from 'src/html'
 import { formatYen } from 'src/i18n'
 import { statementLabel } from 'src/statement'
-import type { Bill, BillTransfer, Entry, EntryKind, EntryPayload, Member } from 'src/api/types'
+import type { Entry, EntryKind, EntryPayload, Member } from 'src/api/types'
 import AmountInput from 'src/components/AmountInput.vue'
+import AwayHint from 'src/components/AwayHint.vue'
+import EntryHistory from 'src/components/EntryHistory.vue'
+import { useEntryAsks } from 'src/composables/entryAsks'
 import { useSavedNotice } from 'src/composables/savedNotice'
-import { needsLabelOnly, payerAbsence, recentTwin, transferDoubt } from 'src/core/entryChecks'
-import { awayDropped, newEntryRule } from 'src/core/away'
+import { needsLabelOnly } from 'src/core/entryChecks'
+import { newEntryRule } from 'src/core/away'
+import { dropForm, giveBack, keepForm, takeBack, takeForm, type EntryForm } from 'src/core/keptForm'
 import { helpBuyFor } from 'src/core/helpBuy'
 import { sendConfirmingJump } from 'src/core/entryEdit'
 import { jumpFactor } from 'src/core/monthlyRows'
 import MemberPicker from 'src/components/MemberPicker.vue'
 import MemoPanel from 'src/components/MemoPanel.vue'
 import SplitEditor from 'src/components/SplitEditor.vue'
+import TaxCalc from 'src/components/TaxCalc.vue'
+import { defaultPayer } from 'src/prefs'
+import { holdReload } from 'src/unsaved'
 import { KIND_PALETTE } from 'src/theme'
 import { useAuth } from 'src/stores/auth'
 import { shouldKeepAsDraft, useDrafts } from 'src/stores/drafts'
@@ -285,7 +310,7 @@ import { useLedger } from 'src/stores/ledger'
 import { useMeta } from 'src/stores/meta'
 import { useNav } from 'src/stores/nav'
 
-const { t, locale } = useI18n()
+const { t } = useI18n()
 const $q = useQuasar()
 const route = useRoute()
 const router = useRouter()
@@ -295,14 +320,16 @@ const nav = useNav()
 const drafts = useDrafts()
 const auth = useAuth()
 const { notifySaved } = useSavedNotice()
+const { payerHereOk, transferOk } = useEntryAsks()
+
+type Rule = Record<string, unknown>
 
 /** 改一笔已有的账时，类型是那笔账自己的 —— 不能去动记新账那边存着的选择 */
 const editKind = ref<EntryKind>('expense')
 const amount = ref(0)
 const categoryId = ref<number | null>(null)
-const payerId = ref<number | null>(null)
 const toMemberId = ref<number | null>(null)
-/** 转账页上那个「帮买」开关（见模板里那段注释）。离开转账页就关 */
+/** 转账页上那个「帮买」开关（见模板里那段注释） */
 const helpBuy = ref(false)
 const title = ref('')
 const date = ref(todayJst())
@@ -332,6 +359,13 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', onVisibleToday)
 })
 const busy = ref(false)
+/**
+ * 这一笔正在发出去。**和 busy 不是一回事**：问「这笔是什么」时 busy 也占着，那时还什么都没存，
+ * 走开要照样留住填的；真在发了，就既不能当「没记完」还给人，也不该再问「改动还没保存」
+ */
+const sending = ref(false)
+/** 改旧账、PATCH 在路上：表单先别动，这会儿改的存不进去。记新账不锁 —— 一锁键盘就收了，没法连着录 */
+const patching = computed(() => sending.value && editingId.value !== null)
 
 /** 路由带了 id ＝ 在改一笔已经记下的账（已出账的也算）。空 ＝ 记新的一笔 */
 const editingId = computed(() => (route.params.id ? Number(route.params.id) : null))
@@ -350,6 +384,24 @@ const showMemo = computed(() => editingId.value === null && nav.addTab === 'memo
 /** 这一笔按「帮买」存：转账页、开关开着 */
 const isHelpBuy = computed(() => kind.value === 'settlement' && helpBuy.value)
 
+/** 每种类型各自点过的付款人。没点过就按下面那条默认算 */
+const payers = ref<Partial<Record<EntryKind, number>>>({})
+/**
+ * 新记一笔先填谁付：我给自己设过的 → 全屋设置的 → 自己，不在籍的跳过。
+ * **只有支出这么填**：转账、帮买、收入记的几乎都是自己经手的那笔，套上别人就把方向记反了
+ */
+const startPayer = computed(() => {
+  if (kind.value !== 'expense') return auth.me?.id ?? null
+  const mine = defaultPayer.value
+  return meta.membersOn(date.value).some((m) => m.id === mine) ? mine : meta.defaultPayerOn(date.value)
+})
+const payerId = computed<number | null>({
+  get: () => payers.value[kind.value] ?? startPayer.value,
+  set: (id) => {
+    if (id !== null) payers.value = { ...payers.value, [kind.value]: id }
+  },
+})
+
 /**
  * 选人那两行的候选：在籍的人。**改旧账时当前选着的人搬走了也摆出来** ——
  * 不摆的话一个都不亮，存下去却还是他，看着像没选上
@@ -362,10 +414,9 @@ const payerChoices = computed(() => withCurrent(meta.activeMembersSelfFirst, pay
 const toChoices = computed(() =>
   withCurrent(meta.activeMembersSelfFirst.filter((m) => m.id !== payerId.value), toMemberId.value),
 )
-// 付款人换成了「转给谁 / 帮谁买」选着的那个人：下面那行把他藏了，选中值却还留着，
-// 按钮一声不吭地灰掉。清掉，让人重选
+// 付款人换成了「转给谁 / 帮谁买」选着的那个人：下面那行把他藏了，选中值却还留着。清掉，让人重选
 watch(payerId, (id) => {
-  if (id !== null && id === toMemberId.value) toMemberId.value = null
+  if (kind.value === 'settlement' && id === toMemberId.value) toMemberId.value = null
 })
 const kindOptions = computed(() => [
   { label: t('kind.expense'), value: 'expense' },
@@ -384,7 +435,11 @@ const ownRule = ref<Record<string, unknown> | null>(null)
 const loadedRule = ref<Record<string, unknown> | null>(null)
 const loadedKind = ref<EntryKind | null>(null)
 
-const rule = ref<Record<string, unknown> | null>(null)
+/** 支出、收入各自调过的分摊（没动过是 null）。切类型、换页都靠它把调好的带回来 */
+const splits = ref<Partial<Record<EntryKind, Rule | null>>>({})
+const rule = computed(() => splits.value[kind.value] ?? null)
+/** 分摊面板此刻显示的那条，动没动过都有 */
+const shown = ref<Rule | null>(null)
 const splitValid = ref(true)
 const splitDiff = ref(0)
 /**
@@ -401,8 +456,8 @@ const splitDiff = ref(0)
  */
 type Swatch = { id: number; color: string }
 const catStyle = (c: Swatch) =>
-  categoryId.value === c.id ? { background: c.color, color: '#fff' } : {}
-const catIcon = (c: Swatch) => (categoryId.value === c.id ? '#fff' : c.color)
+  categoryId.value === c.id ? { background: c.color, color: 'var(--nagaya-on-fill)' } : {}
+const catIcon = (c: Swatch) => (categoryId.value === c.id ? 'var(--nagaya-on-fill)' : c.color)
 
 const amountEl = ref<InstanceType<typeof AmountInput> | null>(null)
 const splitEl = ref<InstanceType<typeof SplitEditor> | null>(null)
@@ -436,13 +491,16 @@ const gridCategories = computed(() => {
 /** loadForEdit 正在把一笔账灌进表单：这期间 kind 的变化不是人切的，别清规则 */
 let hydrating = false
 watch(kind, (now, before) => {
-  if (hydrating) return
-  if (now !== 'settlement') helpBuy.value = false
-  if (before === 'settlement' && now !== 'settlement') {
+  if (hydrating || before !== 'settlement') return
+  // 打开时就在转账页的那种才清：支出切去转账看一眼再切回来，它自己的分摊得还在
+  if (cameAsTransfer) {
     ownRule.value = null
     loadedRule.value = null
   }
+  // 什么都没填就走了：开关别留着，下次来记转账的人看不出它还开着
+  if (now !== 'settlement' && !amount.value) helpBuy.value = false
 })
+let cameAsTransfer = false
 
 /** 支出蓝 / 收入绿 / 转账黄 —— 金额、主按钮、段选中态都跟着它走，
     一眼就知道自己在记哪种账，不用回头看顶上选中的是哪个 */
@@ -481,61 +539,86 @@ const minDate = computed(() => (ledger.prevCutAt ? jstDateOf(ledger.prevCutAt) :
 const dateAllowed = (d: string) =>
   editingId.value !== null || !minDate.value || d.replace(/\//g, '-') >= minDate.value
 
-const dateLabel = computed(() => (date.value === today.value ? t('common.today') : date.value.slice(5)))
+const dateLabel = computed(() => (date.value === today.value ? t('common.today') : shortDate(date.value)))
+const datePop = ref<QPopupProxy | null>(null)
+/** 点了某一天就收起日历（翻月翻年不收）。看点的是什么而不是看值变没变：点当前那天也是「就这天」 */
+function onDateTap(e: Event) {
+  if ((e.target as Element).closest('.q-date__calendar-item--in')) datePop.value?.hide()
+}
 
 /**
- * 除了金额，别的都齐了没有。
+ * 除了金额，还缺什么。
  *
- * 和 canSave 分开，是因为「金额没填」和别的没填**不该是同一种拦法**：
- * 别的没填（分摊不平、转账没选转给谁）是真的走不下去，按钮就该点不动；
- * 而金额没填只是少一个数 —— 按钮保持灰色提醒你，但点得动，点了当场补。
+ * 按钮**一直点得动**：缺了东西只是长得灰，点下去把缺的那一行标出来、说一句。
+ * 原来没选「转给谁」时它是死的，点了没反应，也不说在等什么。
+ * （分类不算缺：没选但写了备注就记「其他」，两个都没有时按保存会弹框问）
  */
-const readyExceptAmount = computed(
-  () =>
-    payerId.value !== null &&
-    // 分摊面板只在支出 / 收入时挂着。切到转账它就卸了，splitValid 停在支出页最后那个值 ——
-    // 那边点成「谁都不参与」再切过来，这一页没有能改的地方，按钮却一直灰着
-    (kind.value === 'settlement' || splitValid.value) &&
-    // 分类不再是硬门槛：没选但写了备注就记「其他」，两个都没有时按保存会弹框问。
-    // 收入本来就没有分类（返现、給付金套不上「日用品/伙食」，写备注更清楚）。
-    (kind.value !== 'settlement' || (toMemberId.value !== null && toMemberId.value !== payerId.value)),
-)
-const canSave = computed(() => amount.value > 0 && readyExceptAmount.value)
+const missing = computed<'payer' | 'to' | 'split' | null>(() => {
+  if (payerId.value === null) return 'payer'
+  if (kind.value === 'settlement') return toMemberId.value === null ? 'to' : null
+  // 分摊面板只在支出 / 收入时挂着，转账不看它
+  // 三个人都点成了「不参与」、金额又还没填：差额是 0，光看 splitValid 看不出来
+  const nobody = !amount.value && !Object.values((shown.value?.weights ?? {}) as Record<string, number>).some(Boolean)
+  return splitValid.value && !nobody ? null : 'split'
+})
+/** 点了按钮才标，补上就灭 */
+const flagged = ref<typeof missing.value>(null)
+watch(missing, () => {
+  flagged.value = null
+})
+const canSave = computed(() => amount.value > 0 && missing.value === null)
 
 // ---------------------------------------------- 金额没填时那个补填框
 
 const asking = ref(false)
-const askAmount = ref('')
+const askAmount = ref(0)
 const askNote = ref('')
-/** 框里打的那串数字。只认数字，和大金额框一个规矩 */
-const askValue = computed(() => Number(digitsOf(askAmount.value)) || 0)
-// 边打边加千分位，和上面那个大金额框一样 —— 三千二和三万二在没有逗号时很容易看错
-watch(askAmount, (v) => {
-  const digits = digitsOf(v)
-  const shown = digits ? Number(digits).toLocaleString('en-US') : ''
-  if (shown !== v) askAmount.value = shown
-})
 
 /** 记新账还是改旧账，各存各的 */
 function submit() {
   return editingId.value !== null ? saveEdit() : save()
 }
 
+/** 刚记完、表单已经清空：手快多点的那一下不该弹出「多少钱？」 */
+let quietUntil = 0
+const QUIET_MS = 800
+
 function onPrimary() {
+  if (busy.value || performance.now() < quietUntil) return
+  if (missing.value !== null) {
+    flagged.value = missing.value
+    const why = {
+      payer: kind.value === 'income' ? t('entry.missReceiver') : t('entry.missPayer'),
+      to: isHelpBuy.value ? t('entry.missHelpFor') : t('entry.missTo'),
+      split: t('entry.missSplit'),
+    }[missing.value]
+    $q.notify({ type: 'warning', message: why, timeout: 2000 })
+    return
+  }
   if (amount.value > 0) {
     void submit()
     return
   }
   // 只差金额：当场补。改旧账时把金额清空了也走这儿 —— 原来点了毫无反应
-  askAmount.value = ''
+  askAmount.value = 0
   askNote.value = title.value
   asking.value = true
 }
 
+/**
+ * 金额、备注框里按回车。接着实体键盘的（桌面）＝提交；手机上只收键盘 ——
+ * 安卓数字键盘的「完成」也是回车，当成提交的话，收一下键盘账就记进去了
+ */
+function onEnter(e: Event) {
+  if (!isSubmitEnter(e)) return
+  if (window.matchMedia('(pointer: fine)').matches) onPrimary()
+  else (e.target as HTMLElement).blur()
+}
+
 function confirmAsk() {
   // 框已经在收起了还在点（连点两下「记入账」）：第二下不算，否则记两笔
-  if (!asking.value || askValue.value <= 0) return
-  amount.value = askValue.value
+  if (!asking.value || askAmount.value <= 0) return
+  amount.value = askAmount.value
   title.value = askNote.value.trim()
   asking.value = false
   // 等框收起来再存：save() 里可能还要再弹一个「这笔是什么」，
@@ -543,53 +626,36 @@ function confirmAsk() {
   void nextTick(() => submit())
 }
 
-function onAskHide() {
-  askAmount.value = ''
-}
-
+const awayCategoryId = computed(() => meta.setting<number | null>('away_category_id', null))
 /**
  * 离家规则管不管这一笔：只有**新记的支出**、分类正是设置里那一类（默认伙食）时才管；
  * 改旧账不套 —— 后端也是这个口径（ledger._away_here），预览和存下去的才一样
  */
-const awayApplies = computed(() => {
-  if (editingId.value !== null || kind.value !== 'expense') return false
-  const cat = meta.setting<number | null>('away_category_id', null)
-  return cat !== null && categoryId.value === cat
-})
-/**
- * 离家模式：这一笔里交给分摊编辑器去剔的人（剔人在 SplitEditor 里，按 core/away.awaySeed）。
- * 全员都离家时不剔（awaySeed 原样返回）
- */
-const awayMembers = computed(() => {
-  if (!awayApplies.value) return []
-  const away = splitMembers.value.filter((m) => m.away)
-  return away.length < splitMembers.value.length ? away : []
-})
-/** 交给分摊编辑器的离家名单：null ＝ 离家规则不管这一笔 */
-const awayIds = computed(() => (awayApplies.value ? awayMembers.value.map((m) => String(m.id)) : null))
-/**
- * 提示里只列**真被剔掉**的人（core/away.awayDropped）：定额规则、剔完剩下的人权重全 0 时
- * awaySeed 原样返回、没剔人；规则里本来就是 0 的人也不算被剔。不然提示说「不算 X」，预览却是 X 担着
- */
-const awayHinted = computed(() => {
-  const ids = awayDropped(
-    seedRule.value,
-    splitMembers.value.map((m) => String(m.id)),
-    awayIds.value ?? [],
-  )
-  return awayMembers.value.filter((m) => ids.includes(String(m.id)))
-})
-/** 交给分摊编辑器的起步规则：这笔自己的 → 分类默认。离家剔人由编辑器自己做（见它的 away） */
-const seedRule = computed(() => ownRule.value ?? selectedCategoryRule.value)
-
-/** 选中分类的默认分摊规则，交给编辑器当初始值 —— 否则预览和实际存下去的不是一回事 */
-const selectedCategoryRule = computed(
+const awayApplies = computed(
   () =>
-    (meta.categories.find((c) => c.id === categoryId.value)?.default_rule_json as
-      | Record<string, unknown>
-      | null
-      | undefined) ?? null,
+    editingId.value === null &&
+    kind.value === 'expense' &&
+    awayCategoryId.value !== null &&
+    categoryId.value === awayCategoryId.value,
 )
+/** 这一笔里正离家的人（提示一人一行）。剔不剔、剔了谁由分摊编辑器按 core/away.awaySeed 定 */
+const awayHere = computed(() => (awayApplies.value ? splitMembers.value.filter((m) => m.away) : []))
+/** 交给分摊编辑器的离家名单：null ＝ 离家规则不管这一笔 */
+const awayIds = computed(() => (awayApplies.value ? awayHere.value.map((m) => String(m.id)) : null))
+/**
+ * 交给分摊编辑器的起步规则，和后端 ledger._inherit 同一条链：这笔自己的 → 分类默认 → 全屋默认。
+ * 收入没有分类（切过来时支出选着的那格还留着，不能拿它的分法）
+ */
+const seedRule = computed(
+  () =>
+    ownRule.value ??
+    (kind.value === 'expense' ? categoryRule(categoryId.value) : null) ??
+    meta.setting<Rule | null>('default_rule', null),
+)
+/** 分类自己的默认分法，没设过是 null */
+function categoryRule(id: number | null): Rule | null {
+  return id === null ? null : (meta.categoryById[id]?.default_rule_json ?? null)
+}
 
 /**
  * 「进这一屏，光标就在金额上」（D16）。
@@ -604,16 +670,9 @@ function focusAmountIfTypable() {
   amountEl.value?.focus()
 }
 
-/**
- * 从备忘翻回表单：补两件 display:none 期间做不了的事 ——
- * 比例轮子重对（隐藏时写 scrollLeft 会被丢掉），光标回到金额上（D16）。
- */
+// 从备忘翻回表单：光标回到金额上（D16）
 watch(showMemo, (hidden) => {
-  if (hidden) return
-  void nextTick(() => {
-    splitEl.value?.sync()
-    focusAmountIfTypable()
-  })
+  if (!hidden) void nextTick(focusAmountIfTypable)
 })
 
 onMounted(async () => {
@@ -622,14 +681,15 @@ onMounted(async () => {
     await loadForEdit(editingId.value)
     return
   }
-  payerId.value = meta.defaultPayerOn(date.value)
   // 「PWA 一打开就是记一笔，启动即光标就位」（router 里那条 D16）——
-  // 触屏设备冷启动那一下除外，理由见 focusAmountIfTypable
-  if (!cold) focusAmountIfTypable()
+  // 触屏设备冷启动那一下除外，理由见 focusAmountIfTypable。
+  // 接着刚才那笔的也不聚焦：一聚焦就全选，碰一下键盘金额就没了
+  if (!cold && !restored.value) focusAmountIfTypable()
 })
 
 /** 正在编辑的那一笔的原样。删除要用它 —— ledger.remove 靠它决定刷哪几份缓存 */
 const loaded = ref<Entry | null>(null)
+const ready = computed(() => editingId.value === null || loaded.value !== null)
 /** 挂在固定费分类上（这种不认作帮买，见 core/helpBuy） */
 const isFixedCost = (e: Entry) => e.category_id !== null && meta.categoryById[e.category_id]?.monthly === true
 
@@ -638,13 +698,16 @@ async function loadForEdit(id: number) {
     const e = await api.get<Entry>(`/api/entries/${id}`)
     hydrating = true
     loaded.value = e
+    splits.value = {}
     // 帮买存下去是支出，打开时回到它记的地方：转账页、开关点亮、「帮谁买」选着那个人
     const helped = helpBuyFor(e, isFixedCost(e))
     editKind.value = helped !== null ? 'settlement' : e.kind
     helpBuy.value = helped !== null
     amount.value = Math.abs(e.amount_jpy)
     categoryId.value = e.category_id
-    payerId.value = e.payer_id
+    // 三种类型都先填这笔自己的付款人：切一下类型不该换人
+    payers.value = { expense: e.payer_id, income: e.payer_id, settlement: e.payer_id }
+    cameAsTransfer = editKind.value === 'settlement'
     toMemberId.value = helped ?? e.to_member_id
     title.value = e.title
     date.value = e.date
@@ -658,53 +721,125 @@ async function loadForEdit(id: number) {
     // watch(kind) 是在下一拍才跑的：等它跑完再放开
     await nextTick()
     hydrating = false
+    asLoaded = formNow()
   } catch (err) {
     hydrating = false
-    // 慢网时还没加载完人就点底栏走了：十秒后超时，别把他从别的页上拽回来
-    if (editingId.value !== id) return
+    // 慢网时还没加载完人就点底栏走了：别在别的页上弹错
+    if (gone) return
     $q.notify({ type: 'negative', message: errorText(err) })
     goBack()
   }
 }
 
+/** 人已经离开这一屏了 */
+let gone = false
+
 function goBack() {
+  // 存着的时候人自己走了：这一下退的是他现在看的那一页
+  if (gone) return
   if (window.history.length > 1) router.back()
   else void router.push({ name: 'entries' })
+}
+
+// ------------------------------------------------ 改到一半就走：先问一句
+
+/** 表单此刻填的（含分摊）。和取回来时不一样 ＝ 有没存的改动 */
+const formNow = () =>
+  JSON.stringify([
+    kind.value, amount.value, title.value, date.value, payerId.value, toMemberId.value, categoryId.value, isHelpBuy.value,
+    kind.value === 'settlement' ? null : [shown.value?.weights, shown.value?.adjustments],
+  ])
+let asLoaded = ''
+/** 存好了、删掉了：这一下离开不用问 */
+let settled = false
+/** 正开着的那个「改动还没保存」 */
+let leaveAsk: DialogChainObject | null = null
+
+// 返回箭头、浏览器返回、点底栏都从这儿过。登录过期被带去登录页的那种不拦，拦了也存不上
+onBeforeRouteLeave((to) => {
+  if (!loaded.value || settled || sending.value || to.name === 'login' || formNow() === asLoaded) return true
+  // 框开着又返回一次：只关框、留在这一页，不再叠一个一样的
+  if (leaveAsk) {
+    leaveAsk.hide()
+    return false
+  }
+  return new Promise<boolean>((resolve) => {
+    leaveAsk = $q.dialog({
+      title: t('entry.leaveTitle'),
+      message: t('entry.leaveBody'),
+      ok: { label: t('entry.leaveDrop'), flat: true, noCaps: true, color: 'negative' },
+      cancel: { label: t('entry.leaveStay'), flat: true, noCaps: true },
+      focus: 'cancel',
+    })
+      .onOk(() => resolve(true))
+      .onCancel(() => resolve(false))
+      .onDismiss(() => {
+        leaveAsk = null
+      })
+  })
+})
+
+/** 那一笔已经不在屏幕上了才知道没存上：光说为什么不够，得说清是哪一笔 */
+function notSaved(body: EntryPayload, why?: string) {
+  const name = body.title?.trim() || (body.category_id == null ? '' : meta.categoryById[body.category_id]?.name)
+  const what = `${name || t(`kind.${body.kind}`)} ${formatYen(Math.abs(body.amount_jpy))}`
+  $q.notify({
+    type: why ? 'negative' : 'warning',
+    message: why ? t('entry.notSaved', { what, why }) : t('entry.notRecorded', { what }),
+    timeout: 6000,
+  })
 }
 
 async function saveEdit() {
   // busy 一进门就占上：「这笔是什么」那个问框也在这段路上，
   // 等它问完再占的话，这期间连点就是两次提交
-  if (busy.value || !canSave.value || payerId.value === null || editingId.value === null) return
+  // gone：冲突框是走开之后才答的话，editingId 已经是别的账了，拿它存就写到那一笔上去
+  if (gone || busy.value || !canSave.value || payerId.value === null || editingId.value === null) return
   busy.value = true
+  let body: EntryPayload | null = null
   try {
-    if (needsLabelOnly(kind.value, isHelpBuy.value) ? !(await askLabel()) : !(await ensureCategory())) return
-    // 只在付款人或日期真改了时问：left_on 常常是事后补标的，原样打开一笔老账再存不该被拦着问
-    const before = loaded.value
-    if ((!before || before.payer_id !== payerId.value || before.date !== date.value) && !(await payerHereOk())) return
+    const category = await settleCategory()
+    if (category === undefined) return
     const id = editingId.value
-    const body: Partial<EntryPayload> = isHelpBuy.value ? helpBuyBody() : {
+    const edited: EntryPayload = isHelpBuy.value ? helpBuyBody() : {
       kind: kind.value,
       date: date.value,
       amount_jpy: signedAmount.value,
       payer_id: payerId.value,
       to_member_id: kind.value === 'settlement' ? toMemberId.value : null,
-      category_id: kind.value === 'expense' ? categoryId.value : null,
+      category_id: category,
       title: title.value,
       // **改旧账时一律把预览正在用的规则发上去**，不去镜像后端「没发规则时用哪条」
       // 的判据：换过分类又换回来、支出改收入、改过余数设置 …… 那套判据前端总有
       // 一处对不上，屏幕上的分摊和存下去的就成了两回事
-      rule: kind.value === 'settlement' ? null : (rule.value ?? splitEl.value?.currentRule() ?? null),
+      rule: kind.value === 'settlement' ? null : shown.value,
     }
+    body = edited
+    // 只在付款人或日期真改了时问：left_on 常常是事后补标的，原样打开一笔老账再存不该被拦着问
+    const before = loaded.value
+    if ((!before || before.payer_id !== edited.payer_id || before.date !== edited.date) && !(await payerHereOk(edited))) return
     // **固定费撞上量级闸**（和上期差出好几倍）：不是存失败，是要人确认一句（core/entryEdit）。
     // 点「回去改」＝什么都没写，留在这一页
-    const saved = await sendConfirmingJump((extra) => ledger.update(id, version.value, { ...body, ...extra }), confirmJump)
+    const send = async (extra: { confirm_jump?: true }) => {
+      sending.value = true
+      try {
+        return await ledger.update(id, version.value, { ...edited, ...extra })
+      } finally {
+        sending.value = false
+      }
+    }
+    const saved = await sendConfirmingJump(send, (jump) => confirmJump(jump, category))
     if (saved === null) return
-    // 改上了就是改上了：后面这次刷新失败（断网）不许报成「没存上」
-    await ledger.refresh().catch(() => {})
-    $q.notify({ type: 'positive', message: t('entry.saved'), timeout: 1200 })
+    settled = true
+    // 那一行已经就地换上了，整份列表后台慢慢对：慢网下等它，人对着转圈白等十秒
+    void ledger.refresh().catch(() => {})
+    $q.notify({ type: 'positive', message: t('entry.saved'), timeout: 2000 })
     goBack()
   } catch (e) {
+    if (gone && body) {
+      notSaved(body, errorText(e))
+      return
+    }
     if (e instanceof ApiError && e.code === 'version_conflict') {
       busy.value = false
       void resolveConflict()
@@ -724,10 +859,10 @@ async function saveEdit() {
  * 量级闸问一句「真是这个数？」—— 和固定费面板（MonthlyFixed.confirmJump）同一个框、同一套话。
  * 倍数是后端拿本期这一项的合计和上次出账时的比出来的。点空白处关掉＝回去改
  */
-function confirmJump(jump: { ratio?: unknown; direction?: unknown }): Promise<boolean> {
+function confirmJump(jump: { ratio?: unknown; direction?: unknown }, category: number | null): Promise<boolean> {
   const n = jumpFactor(jump.ratio)
   const down = jump.direction === undefined ? Number(jump.ratio) < 1 : jump.direction === 'down'
-  const name = (categoryId.value === null ? undefined : meta.categoryById[categoryId.value]?.name) ?? ''
+  const name = (category === null ? undefined : meta.categoryById[category]?.name) ?? ''
   const p = { name, amount: formatYen(Math.abs(signedAmount.value)), n }
   const message = n === null ? t('errors.amount_jump') : down ? t('monthly.jumpDown', p) : t('monthly.jumpUp', p)
   return new Promise((resolve) => {
@@ -755,9 +890,11 @@ async function resolveConflict() {
   try {
     latest = await api.get<Entry>(`/api/entries/${id}`)
   } catch (err) {
-    $q.notify({ type: 'negative', message: errorText(err) })
+    if (!gone) $q.notify({ type: 'negative', message: errorText(err) })
     return
   }
+  // 等的时候选了「放弃」走开：再弹出来问「用哪一份」，问的就是另一页上的另一笔账
+  if (gone) return
   const before = loaded.value
   // **这笔刚被出账带走了**（没人改过它）：得照实说。用「别人改了分摊或备注」兜底的话，
   // 人点了覆盖，改的就是一张刚发进群里的账单，而他全程不知道
@@ -767,7 +904,7 @@ async function resolveConflict() {
     $q.dialog({
       title: t('entry.conflictTitle'),
       message: t('entry.conflictCut', { label }),
-      cancel: true,
+      ...conflictButtons(),
       persistent: true,
     })
       .onOk(() => {
@@ -787,7 +924,7 @@ async function resolveConflict() {
       const name = (mid: number) => meta.byId[mid]?.display_name ?? String(mid)
       changes.push(`${t('entry.payer')} ${name(before.payer_id)} → ${name(latest.payer_id)}`)
     }
-    if (before.date !== latest.date) changes.push(`${t('entry.conflictDate')} ${before.date} → ${latest.date}`)
+    if (before.date !== latest.date) changes.push(`${t('entry.conflictDate')} ${shortDate(before.date)} → ${shortDate(latest.date)}`)
     if (before.kind !== latest.kind) changes.push(`${t(`kind.${before.kind}`)} → ${t(`kind.${latest.kind}`)}`)
     if (before.category_id !== latest.category_id) {
       const cat = (cid: number | null) => (cid === null ? '—' : (meta.categoryById[cid]?.name ?? String(cid)))
@@ -798,7 +935,7 @@ async function resolveConflict() {
   $q.dialog({
     title: t('entry.conflictTitle'),
     message: t('entry.conflictBody', { changes: changes.join('、') || t('entry.conflictOther') }),
-    cancel: true,
+    ...conflictButtons(),
     persistent: true,
   })
     .onOk(() => {
@@ -810,15 +947,20 @@ async function resolveConflict() {
     .onCancel(() => void reloadFresh(id))
 }
 
+const conflictButtons = () => ({
+  ok: { label: t('entry.conflictMine'), flat: true, noCaps: true },
+  cancel: { label: t('entry.conflictTheirs'), flat: true, noCaps: true },
+})
+
 /**
  * 放弃我的修改、换成服务器上的最新版。**表单里动过的分摊也一并清掉** —— 只重灌字段的话，
  * 金额换成了别人的、分摊却还是我刚才调的，随手再存一次就把以为已经放弃的分摊存了进去
  */
 async function reloadFresh(id: number) {
-  rule.value = null
   await loadForEdit(id)
-  await nextTick()
   splitEl.value?.reset()
+  await nextTick()
+  asLoaded = formNow()
 }
 
 /**
@@ -838,7 +980,7 @@ function removeEntry() {
   // 「确定」连点两下 onOk 会跑两遍：第二遍的 DELETE 是空操作照样成功，于是弹两条「已删掉」、
   // goBack() 退两步 —— 人被带回更早的那一页，甚至退出 App
   let fired = false
-  $q.dialog({ title: t('common.delete'), message: t('entry.deleteConfirm'), cancel: true }).onOk(
+  $q.dialog({ title: t('common.delete'), message: t('entry.deleteConfirm'), ...askToLose(t('common.delete')) }).onOk(
     async () => {
       if (fired) return
       fired = true
@@ -859,7 +1001,8 @@ function removeEntry() {
         $q.notify({ type: 'negative', message: errorText(e) })
         return
       }
-      await ledger.refresh().catch(() => {})
+      settled = true
+      void ledger.refresh().catch(() => {})
       // 先弹再走。直接用地址打开这一屏时（刷新、PWA 快捷方式），goBack() 会跨文档，
       // 整页一重载这条撤销就没了 —— 而它正是这次删除唯一的后悔药
       $q.notify({
@@ -873,7 +1016,7 @@ function removeEntry() {
             handler: async () => {
               try {
                 await ledger.restore(id)
-                await ledger.refresh().catch(() => {})
+                void ledger.refresh().catch(() => {})
                 $q.notify({ type: 'positive', message: t('entry.restored'), timeout: 1500 })
               } catch (e) {
                 $q.notify({ type: 'negative', message: errorText(e) })
@@ -886,22 +1029,24 @@ function removeEntry() {
     },
   )
 }
-watch(
-  () => meta.settings.length,
-  () => {
-    if (payerId.value === null) {
-      payerId.value = meta.defaultPayerOn(date.value)
-    }
-  },
-)
-
 function pickCategory(id: number) {
-  categoryId.value = categoryId.value === id ? null : id
-  ownRule.value = null       // 换了分类就用新分类的默认分摊，跟记新账时一致
+  const next = categoryId.value === id ? null : id
+  categoryId.value = next
+  // 这笔原来的分法，只在新旧两个分类都没有自己的默认分法时跟着走；选回原来那一类就恢复
+  const was = loaded.value?.category_id ?? null
+  const keeps = next === was || (categoryRule(next) === null && categoryRule(was) === null)
+  ownRule.value = keeps ? loadedRule.value : null
 }
 
-function onSplitChange(next: Record<string, unknown> | null, valid: boolean, diff: number) {
-  rule.value = next
+/** 点了「X 已回来」：正在填的这笔也算上他。等一拍 —— 没动过分摊的，名单一变自己就重来了 */
+async function onBack(id: number) {
+  await nextTick()
+  splitEl.value?.include(id)
+}
+
+function onSplitChange(next: Rule | null, valid: boolean, diff: number, now: Rule) {
+  splits.value = { ...splits.value, [kind.value]: next }
+  shown.value = now
   splitValid.value = valid
   splitDiff.value = diff
 }
@@ -910,32 +1055,34 @@ function onSplitChange(next: Record<string, unknown> | null, valid: boolean, dif
 const fallbackCategoryId = computed(() => meta.setting<number | null>('fallback_category_id', null))
 
 /**
- * 支出没选分类时怎么办。
+ * 这笔挂哪个分类。`undefined` ＝ 人在问话框里取消了（和「不带分类」的 null 不是一回事）。
  *
- * 写了备注就记进「其他」—— 备注已经说清这笔是什么了，再逼人点一下分类是多余的。
+ * 支出没选分类时：写了备注就记进「其他」—— 备注已经说清这笔是什么了，再逼人点一下分类是多余的。
  * 两样都没有就弹框问：这种账过三个月自己都认不出来，不该让它这么进库。
  * 弹框里填了备注就直接存，想选分类就取消回去点。
+ * 兜底分类没设（全新部署、或者在面板上清空了）就不带分类记。
+ *
+ * **只算出来，不写回表单**：写回去的话分摊面板当场按那一类的分法重来，存下去的就不是人看着的那份；
+ * 后面再问一句被取消，表单上也凭空多出一个没点过的分类
  */
-async function ensureCategory(): Promise<boolean> {
-  if (kind.value !== 'expense' || categoryId.value !== null) return true
-  if (!(await askLabel())) return false
-  // 兜底分类没设（全新部署、或者在面板上清空了）就不带分类记 —— 备注已经说清
-  // 这笔是什么了。原来这里 return false，按钮点了毫无反应，也没有一句话
-  categoryId.value = fallbackCategoryId.value
-  return true
+async function settleCategory(): Promise<number | null | undefined> {
+  const labelled = needsLabelOnly(kind.value, isHelpBuy.value) || (kind.value === 'expense' && categoryId.value === null)
+  if (labelled && !(await askLabel())) return undefined
+  if (kind.value !== 'expense') return null
+  return categoryId.value ?? fallbackCategoryId.value
 }
 
 /**
  * 备注空着就弹框问「这笔是什么」：填了写进备注 → true，取消或填空 → false（回表单，填的一字不动）。
- * 帮买和收入只走这一步、不挂兜底分类（core/entryChecks.needsLabelOnly）
+ * 帮买和收入只问这一句、不挂兜底分类（core/entryChecks.needsLabelOnly）
  */
 async function askLabel(): Promise<boolean> {
   if (title.value.trim()) return true
   const typed = await new Promise<string | null>((resolve) => {
     $q.dialog({
       title: t('entry.needLabel'),
-      prompt: { model: '', type: 'text', maxlength: 40 },
-      cancel: true,
+      prompt: { model: '', type: 'text', maxlength: 40, isValid: (v: string) => !!v.trim() },
+      ...askTo(editingId.value === null ? t('entry.record') : t('entry.save')),
     })
       .onOk((v: string) => resolve(v))
       .onCancel(() => resolve(null))
@@ -973,24 +1120,24 @@ async function save() {
   if (busy.value || !canSave.value || payerId.value === null) return
   busy.value = true
   try {
-    // 人亲手改过的分摊，在补兜底分类之前先拿下来：补了分类，分摊面板会按新分类重来，把它吞掉
-    const shownRule = rule.value
-    if (needsLabelOnly(kind.value, isHelpBuy.value) ? !(await askLabel()) : !(await ensureCategory())) return
-    const body = isHelpBuy.value ? helpBuyBody() : {
+    const category = await settleCategory()
+    if (category === undefined) return
+    // 兜底分类是存的这一刻才挂上的：它自己有分法、或者正是离家那一类，后端就会换一种分
+    const fellBack = category !== null && category !== categoryId.value
+    const freeze =
+      awayApplies.value || (fellBack && (category === awayCategoryId.value || categoryRule(category) !== null))
+    const body: EntryPayload = isHelpBuy.value ? helpBuyBody() : {
       kind: kind.value,
       date: date.value,
       amount_jpy: signedAmount.value,
       payer_id: payerId.value!,
       to_member_id: kind.value === 'settlement' ? toMemberId.value : null,
-      category_id: kind.value === 'expense' ? categoryId.value : null,
+      category_id: category,
       title: title.value,
-      // 没动过分摊时多半发 null 交给后端继承；离家那一类例外，冻结屏幕上的预览发（core/away.newEntryRule）。
+      // 没动过分摊时多半发 null 交给后端继承，要冻结预览的那几种见 core/away.newEntryRule。
       // 离线草稿里存的也是这一份 —— 补交时谁离家变了，也照记账那一刻屏幕上的分
-      rule: newEntryRule(kind.value, awayApplies.value, shownRule, rule.value, splitEl.value?.currentRule() ?? null),
+      rule: newEntryRule(kind.value, freeze, rule.value, shown.value),
     }
-    // 存之前多问一句的那几条：都只问、默认按钮是「照记」，取消就回表单（填的一个字不动）
-    if (!(await payerHereOk())) return
-    if (kind.value === 'settlement' && !isHelpBuy.value && !(await transferOk(body))) return
     const payload = {
       ...body,
       // 响应丢在路上时这笔会转成离线草稿，补交带着同一个键 —— 后端认得出，不记第二遍。
@@ -998,10 +1145,40 @@ async function save() {
       // 但内容改过就换一个 —— 否则改过的这笔会被当成上一笔的重试，拿回来的是旧的那笔
       client_key: keyFor(body),
     }
-    try {
-      const saved = await ledger.create(payload)
-      notifySaved(saved)
+    // 发出去的就是这一刻屏幕上的：等回音时人可能已经在打下一笔了，撤销、失败要放回的是这份
+    const form = snapshot()
+    const me = auth.me?.id ?? null
+    // 记上了、或者转成草稿了：清空等下一笔。已经在打下一笔的，打了的留着
+    const landed = (after?: () => void) => {
+      if (gone) return
+      if (typing(form)) {
+        dropSent(form)
+        return
+      }
+      quietUntil = performance.now() + QUIET_MS
+      after?.()
       reset()
+    }
+    // 从问话就算「在发」：那时走开、随后又答了「照记」的，这笔照样会记上，不能再摆回表单里
+    sending.value = true
+    sent = form
+    // 取余额、等人答的时候还没有写请求，走开那一下正好换新版的话整页重载，这笔就无声没了
+    const release = holdReload(() => true)
+    try {
+      // 存之前多问一句的那几条（composables/entryAsks）
+      if (!(await payerHereOk(body)) || (body.kind === 'settlement' && !(await transferOk(body)))) {
+        if (gone && !giveBack(form, me)) notSaved(body)
+        return
+      }
+      const saved = await ledger.create(payload)
+      // 撤销十有八九是发现填错了要改：还没开始填下一笔的话，把这笔放回来，不用从头再打
+      notifySaved(saved, () => {
+        if (gone) giveBack({ ...form, key: { value: newClientKey(), body: '' } }, me)
+        else if (isBlank()) fill(form)
+      })
+      landed(() => {
+        if (body.kind === 'expense' && !isHelpBuy.value && categoryId.value === form.categoryId) categoryId.value = category
+      })
     } catch (e) {
       // 只有「连不上服务器」和「登录过期」才转存草稿（drafts.shouldKeepAsDraft）。金额方向错、
       // 账期已关这类是**服务器明确拒绝**，存成草稿只会让人以后反复补交同一笔失败的账（D15）
@@ -1011,6 +1188,7 @@ async function save() {
         // 有网了再点一次「记入账」就是这一笔
         if (!drafts.add(payload, auth.me?.id ?? null)) {
           $q.notify({ type: 'negative', message: t('draft.notStored'), timeout: 6000 })
+          if (gone) giveBack(form, me)
           return
         }
         // 登录过期：页面正被跳去登录，这句得说清这一笔去哪了、回来怎么补交
@@ -1020,7 +1198,11 @@ async function save() {
           message: expired ? t('draft.savedExpired') : t('draft.savedOffline'),
           timeout: expired ? 6000 : 2500,
         })
-        reset()
+        landed()
+      } else if (gone || typing(form)) {
+        // 人走了、或者已经在打下一笔：屏幕上看不到这一笔了，得说清是哪一笔
+        if (gone) giveBack(form, me)
+        notSaved(body, errorText(e))
       } else {
         $q.notify({
           type: 'negative',
@@ -1028,134 +1210,44 @@ async function save() {
           timeout: 4000,
         })
       }
+    } finally {
+      release()
     }
   } finally {
     busy.value = false
+    sending.value = false
+    sent = null
   }
 }
 
-/**
- * 问一句、等人答：「照记」→ true，「回去改」（或点框外）→ false。
- * 默认按钮是「照记」—— 这几条都是弱证据（预付、拖了一轮再还、搬走的人回来还钱都正当），
- * 只是让人看一眼，不该把正常的账拦在门外
- */
-function ask(message: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    $q.dialog({
-      title: t('entry.checkTitle'),
-      message,
-      ok: { label: t('entry.recordAnyway'), unelevated: true, noCaps: true },
-      cancel: { label: t('entry.goBackEdit'), flat: true, noCaps: true },
-      focus: 'ok',
-    })
-      .onOk(() => resolve(true))
-      .onCancel(() => resolve(false))
-  })
-}
+/** 新记的这笔正在发的那一份。没在发就是 null */
+let sent: EntryForm | null = null
 
 /**
- * 付款人在这笔的日期当天住不住这儿。后端照收：搬走的人那天之后垫的钱，另外两个人要全担 ——
- * 多半是搬走的人自己的手机默认填了自己，或者日期点错了一年。
- * 只管支出 / 收入（帮买存下去也是支出）。**转账不问**：搬走的人回来把最后那笔还清是常事。
- * **固定费不问**：出账时日期统一盖成出账日（D30），月中搬走的人交的房租在结构上必然「不在籍」
+ * 等回音的时候在打下一笔了。**只看金额和备注**：去「收入」看一眼、点一下别的分类也算的话，
+ * 已经记上的那笔就一直摆着，再点一次就是两笔
  */
-async function payerHereOk(): Promise<boolean> {
-  if (payerId.value === null) return true
-  if (kind.value === 'settlement' && !isHelpBuy.value) return true
-  if (categoryId.value !== null && meta.categoryById[categoryId.value]?.monthly) return true
-  const m = meta.byId[payerId.value]
-  const away = m ? payerAbsence(m, date.value) : null
-  if (!m || away === null) return true
-  return ask(
-    away === 'left'
-      ? t('entry.payerLeft', { name: m.display_name, left: m.left_on ?? '', date: date.value })
-      : t('entry.payerNotYet', { name: m.display_name, joined: m.joined_on, date: date.value }),
-  )
-}
+const typing = (form: EntryForm) => amount.value !== form.amount || title.value !== form.title
 
-/**
- * 记一笔转账前的两条核对（帮买不走这儿，账单上「确认已完成」那条路也不走 —— 那边后端在锁里核过）：
- *
- * 1. **刚才是不是有人记过一模一样的**（同一对人、同金额，duplicate_transfer_hours 小时内）。
- *    收款人在账单上点了「确认已完成」、付款人又在这儿记一次，两笔都进账，余额动两倍。
- *    看的是本机的流水（ledger.entries）；离线草稿补交不走这儿 —— 那时问了也没人答。
- * 2. **方向和量级**：照此刻的余额和此刻的方案（现取 /api/balances 和草稿账单 /api/bill；
- *    余额取不到就不问 —— 拿缓存的旧数提示，说的数字可能早就不对了；方案取不到就只看余额）。
- *    付款人是被欠钱的那个、收款人是欠钱的那个、方案里也没有这一对：方向多半记反了；
- *    比付款人此刻欠的、方案里这一对的额（取大的）多出 transfer_check_tolerance 以上：
- *    多打了一个 0，或者是预付。关掉「算最少转账」时照方案付的那几笔不该被问（见 transferDoubt）。
- * 都只问一句，措辞是「方向对吗」而不是「方向错了」：Go 借现金给 Kan 也长这样
- */
-async function transferOk(body: EntryPayload): Promise<boolean> {
-  const name = (id: number | null | undefined) => (id == null ? '' : (meta.byId[id]?.display_name ?? String(id)))
-  const twin = recentTwin(ledger.entries, {
-    payer_id: body.payer_id,
-    to_member_id: body.to_member_id ?? null,
-    amount_jpy: body.amount_jpy,
-  }, meta.setting<number>('duplicate_transfer_hours', 48))
-  if (twin) {
-    const by = twin.created_by === null ? '' : name(twin.created_by)
-    const ok = await ask(
-      t('entry.checkTwin', {
-        by: by || t('entry.someone'),
-        from: name(twin.payer_id),
-        to: name(twin.to_member_id),
-        amount: formatYen(twin.amount_jpy),
-        date: twin.date.slice(5),
-      }),
-    )
-    if (!ok) return false
-  }
-  // 明知断网就别去取（取不到也要等它报错）：这一笔马上要转成离线草稿，别挡着它
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true
-  let balances: Record<string, number>
-  let plan: BillTransfer[]
-  try {
-    const [bal, draft] = await Promise.all([
-      api.get<{ balances: Record<string, number> }>('/api/balances'),
-      // 草稿账单的 transfers 就是「此刻方案」（全部流水、按此刻的「算最少转账」设置算）
-      api.get<Bill>('/api/bill').catch(() => null),
-    ])
-    balances = bal.balances
-    plan = draft?.transfers ?? []
-  } catch {
-    return true
-  }
-  const toId = body.to_member_id ?? -1
-  const doubt = transferDoubt(
-    balances,
-    body.payer_id,
-    toId,
-    body.amount_jpy,
-    meta.setting<number>('transfer_check_tolerance', 1000),
-    plan.find((x) => x.from_id === body.payer_id && x.to_id === toId)?.amount ?? 0,
+/** 打了的留着，还是上一笔的那几样清掉，换个幂等键 */
+function dropSent(form: EntryForm) {
+  if (amount.value === form.amount) amount.value = 0
+  if (title.value === form.title) title.value = ''
+  // 支出、收入各有一份分摊：只清没动过的那几份，等的时候新调的留着
+  splits.value = Object.fromEntries(
+    Object.entries(splits.value).filter(([k, r]) => JSON.stringify(r) !== JSON.stringify(form.splits[k as EntryKind] ?? null)),
   )
-  if (!doubt) return true
-  const from = name(body.payer_id)
-  const to = name(body.to_member_id)
-  return ask(
-    doubt.kind === 'direction'
-      ? t('entry.checkDirection', {
-          from,
-          to,
-          owed: formatYen(doubt.payerOwed),
-          owes: formatYen(doubt.toOwes),
-          amount: formatYen(body.amount_jpy),
-        })
-      : t('entry.checkOver', { from, owe: formatYen(doubt.owe), over: formatYen(doubt.over) }),
-  )
+  if (!splits.value[kind.value]) splitEl.value?.reset()
+  formKey = { value: newClientKey(), body: '' }
+  restored.value = false
 }
 
 /** 这一笔的幂等键：内容没变就沿用（重试），变了就换新的（见 save 里那段） */
-let formKey = newClientKey()
-let lastBody = ''
+let formKey = { value: newClientKey(), body: '' }
 function keyFor(body: object): string {
   const sig = JSON.stringify(body)
-  if (sig !== lastBody) {
-    formKey = newClientKey()
-    lastBody = sig
-  }
-  return formKey
+  if (sig !== formKey.body) formKey = { value: newClientKey(), body: sig }
+  return formKey.value
 }
 
 /**
@@ -1163,13 +1255,93 @@ function keyFor(body: object): string {
  * 超市小票一串日用品可以连着录；要换分类点一下就行，不必先清空。
  */
 function reset() {
-  lastBody = ''                  // 下一笔是新的一笔，换键
+  formKey.body = ''              // 下一笔是新的一笔，换键
   amount.value = 0
   title.value = ''
-  rule.value = null
-  splitEl.value?.reset()
+  clearSplits()
+  // 从转账页切出来记完的：那边开着的「帮买」是上一笔的事了
+  if (kind.value !== 'settlement') helpBuy.value = false
+  restored.value = false
+  dropForm()
   amountEl.value?.focus()
 }
+
+// ------------------------------------------------ 记到一半切走，回来接着记（core/keptForm）
+
+/** 表单是接着刚才那笔填的，不是空的 */
+const restored = ref(false)
+/** 放回过几次。分摊表只在挂上时读一次 initial，靠它换 key 重挂 */
+const fills = ref(0)
+
+function clearSplits() {
+  splits.value = {}
+  splitEl.value?.reset()
+}
+
+/** 从头来：类型留着，别的都回到刚进这一屏的样子 */
+function clearForm() {
+  payers.value = {}
+  categoryId.value = null
+  toMemberId.value = null
+  helpBuy.value = false
+  date.value = today.value
+  reset()
+}
+
+const isBlank = () => !amount.value && !title.value.trim() && !Object.values(splits.value).some(Boolean)
+
+const snapshot = (): EntryForm => ({
+  kind: kind.value,
+  amount: amount.value,
+  title: title.value,
+  categoryId: categoryId.value,
+  payers: payers.value,
+  toMemberId: toMemberId.value,
+  helpBuy: helpBuy.value,
+  date: date.value === today.value ? null : date.value,
+  splits: splits.value,
+  key: { ...formKey },
+})
+
+/** 放回表单。幂等键不在这儿管：切走回来的要沿用，撤销掉的那笔得换新的 */
+function fill(form: EntryForm) {
+  kind.value = form.kind
+  amount.value = form.amount
+  title.value = form.title
+  categoryId.value = form.categoryId
+  payers.value = form.payers
+  toMemberId.value = form.toMemberId
+  helpBuy.value = form.helpBuy
+  date.value = form.date ?? today.value
+  splits.value = form.splits
+  restored.value = true
+  fills.value++
+}
+
+if (editingId.value === null) {
+  const form = takeForm(auth.me?.id ?? null)
+  if (form) {
+    fill(form)
+    formKey = form.key
+  }
+  onBeforeUnmount(takeBack((form) => {
+    // 正写着备忘也不接：放回来会把他从备忘拽到「支出」
+    if (showMemo.value || !isBlank()) return false
+    fill(form)
+    formKey = form.key
+    return true
+  }))
+  onBeforeUnmount(() => {
+    // 正在发的那笔不留：记上了还摆回来，再点一次就是两笔。没记上的由 save 自己留。
+    // 等回音时已经打上的下一笔要留
+    if (sent && !typing(sent)) return
+    if (sent) dropSent(sent)
+    if (!isBlank()) keepForm(snapshot(), auth.me?.id ?? null)
+  })
+}
+onBeforeUnmount(() => {
+  gone = true
+})
 </script>
 
 <style scoped>
@@ -1185,15 +1357,40 @@ function reset() {
    （导航 + 操作条）算进 q-page-container 的 padding-bottom */
 .label { font-size: 14px; }
 
-/* 卡片里第一行：备注和日期。下边一条细线把它和金额隔开 */
-.top-field { border-bottom: 1px solid var(--nagaya-line); }
+/* 日期按钮的字和下面那条线的右端对齐：把按钮自己的内边距吐出去 */
+.date-btn { min-height: 44px; margin-right: -6px; padding: 0 6px; }
+/* 接着上次那半笔：一行小字，「清空」点得到的地方比字大 */
+.restored {
+  padding-top: 6px;
+  color: var(--nagaya-ink-3);
+  font-size: 12px;
+  text-align: center;
+}
+.restored button {
+  margin: -14px -12px;
+  padding: 14px 12px;
+  border: none;
+  background: none;
+  color: var(--nagaya-accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
 .field {
   min-height: 52px;                       /* 三行一样高，拇指点哪一行都一样 */
   border-bottom: 1px solid var(--nagaya-line);
 }
 /* 转账没有分摊区，「转给谁」就是卡片的最后一行 —— 底下那条线挂空了 */
 .fields:last-child .field:last-child { border-bottom: none; }
-.split-panel { padding: 4px 0 12px; }
+/* 点了「记入账」才发现缺的那一行 */
+.field.miss {
+  margin: 0 -16px;
+  padding: 0 16px;
+  background: var(--nagaya-warn-bg);
+}
+.field.miss .label { color: var(--nagaya-warn) !important; font-weight: 600; }
+.help-toggle { margin-right: -9px; }     /* 开关自带一圈透明的边，右端才和下面的对齐 */
+.split-panel { padding-bottom: 6px; }
 
 .cat-grid {
   display: grid;
@@ -1201,7 +1398,7 @@ function reset() {
      右边会空出一格，整排偏左，看着像上面的金额没居中 */
   grid-template-columns: repeat(4, 1fr);
   gap: 8px;
-  padding: 2px 12px 12px;
+  padding: 0 12px 10px;
 }
 .cat {
   display: flex;
@@ -1222,9 +1419,6 @@ function reset() {
 }
 /* 按下去缩一点：点中了没有，手指底下就知道 */
 .cat:active { transform: scale(0.95); background: var(--nagaya-press); }
-/* 选中态的字色由 catStyle() 给（深色分类配白字、浅色配黑字） */
-
-
 
 .actions :deep(.q-btn) { min-height: 48px; font-size: 17px; font-weight: 600; }
 /* 「该填的还没填」这个信号要留着，所以长得和禁用一模一样（Quasar 的禁用态
@@ -1240,7 +1434,7 @@ function reset() {
 .date-pop :deep(.q-date) { box-shadow: none; border-radius: 0; }
 .date-hint { max-width: 290px; border-top: 1px solid var(--nagaya-line); }
 /* 画在底栏里：不需要 fixed、不需要 z-index、也不用和底栏叠 1px 防缝 ——
-   它们本来就是同一个固定容器的上下两层，底色也由底栏给（半透明 + 模糊） */
+   它们本来就是同一个固定容器的上下两层，底色也由底栏给 */
 .actions {
   padding: 8px 16px 4px;
 }
@@ -1254,10 +1448,5 @@ function reset() {
   font-size: 12px;
   text-align: center;
   padding-bottom: 4px;
-}
-.away-hint {
-  margin-top: 6px;
-  font-size: 12px;
-  color: var(--nagaya-ink-3);
 }
 </style>

@@ -22,10 +22,13 @@ vi.mock('src/stores/auth', async () => {
 })
 /** 实际交上去的那几笔（金额） */
 const submitted = vi.hoisted(() => [] as number[])
+/** 交到这个金额就断网 */
+const cutAt = vi.hoisted(() => ({ v: 0 }))
 vi.mock('src/stores/ledger', () => ({
   useLedger: () => ({
     create: (p: EntryPayload) => {
       submitted.push(p.amount_jpy)
+      if (p.amount_jpy === cutAt.v) return Promise.reject(Object.assign(new ApiError('network', ''), { code: 'network' }))
       return Promise.resolve({ id: 9, ...p, statement_id: null })
     },
   }),
@@ -69,6 +72,17 @@ describe('离线草稿', () => {
     expect(ok).toBe(1)
     expect(saved.map((e) => e.amount_jpy)).toEqual([777])
     expect(drafts.count).toBe(0)
+  })
+
+  it('连不上就停：后面的不再一笔笔等超时，也都算没交上', async () => {
+    const drafts = useDrafts()
+    for (const [i, n] of [100, 200, 300].entries()) drafts.add({ ...body, amount_jpy: n, client_key: `n${i}` }, 1)
+    cutAt.v = 200
+    const { ok, offline } = await drafts.submitAll()
+    cutAt.v = 0
+    expect(submitted).toEqual([100, 200])
+    expect({ ok, offline }).toEqual({ ok: 1, offline: 2 })
+    expect(drafts.mine.map((d) => d.payload.amount_jpy), '交上的那笔去掉，剩下的都留着').toEqual([200, 300])
   })
 
   it('谁存的只给谁看、谁补交、谁丢弃；没记名的谁都给看（第四轮 §B-4）', async () => {

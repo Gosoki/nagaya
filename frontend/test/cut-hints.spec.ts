@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from 'vitest'
 
-import { cutParams, cutRows, offCycle, shouldStopAfterCarry } from '../src/core/cutHints'
+import { carriedRuleText, cutParams, cutRows, offCycle, shouldStopAfterCarry } from '../src/core/cutHints'
 
 type R = {
   name: string
@@ -87,5 +87,18 @@ describe('出账带不带 after_statement_id（审计 #5 / R27）', () => {
 
   it('老后端不给这个字段：两边都不带', () => {
     expect(cutParams(undefined)).toEqual({ carry: {}, query: '' })
+  })
+})
+
+describe('照上期会抄进来的分法怎么念', () => {
+  const nameOf = (id: number) => ({ 1: '甲', 2: '乙' })[id] ?? '?'
+  it('比例一样就只念调整额，带正负号', () => {
+    expect(carriedRuleText({ weights: { '1': 1, '2': 1 }, adjustments: { '1': 40_000, '2': -500 } }, nameOf)).toBe('甲 +40,000、乙 -500')
+  })
+  it('比例不一样要念出来', () => {
+    expect(carriedRuleText({ weights: { '1': 2, '2': 1 }, adjustments: { '1': 0 } }, nameOf)).toBe('甲 2 : 乙 1')
+  })
+  it('均分给空串，由调用方说', () => {
+    expect(carriedRuleText({ weights: { '1': 1, '2': 1 } }, nameOf)).toBe('')
   })
 })

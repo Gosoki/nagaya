@@ -19,6 +19,8 @@
   --nagaya-ink-2: #5b6069;    /* 标签、日期、垫付人             6.3:1 */
   --nagaya-ink-3: #6e747e;    /* 12px 元信息、列头              4.7:1 */
   --nagaya-ink-4: #a1a7b0;    /* 占位符、禁用 —— 不承载信息，才允许低对比 */
+  --nagaya-on-fill: #ffffff;  /* 实色底（主题色、类型色、头像色）上的字和图标，深浅两套都是白 */
+  --nagaya-pos-fill: #1f7a4d; /* 「已记下」那条绿色提示条的底，白字 5.3:1（Quasar 的 positive 是收入色，只有 3.4:1） */
   --nagaya-ink-5: #c9ccd2;    /* 「还没填」的那个 0：必须一眼看出不是值 */
 
   /* ---------------------------------------------------------- 底与线
@@ -29,12 +31,11 @@
   --nagaya-bg: #f2f3f7;                     /* 页面底（分组灰） */
   --nagaya-surface: #ffffff;                /* 卡片、表单 */
   --nagaya-surface-2: #ffffff;              /* 浮起来的：弹窗、菜单 */
-  /* 顶栏/底栏：半透明 + 背景模糊，内容从底下滚过去看得见一点影子。
-     不透明的那个值给 theme-color 和不支持模糊的浏览器用 */
-  --nagaya-bar: rgba(249, 249, 251, 0.92);
-  --nagaya-bar-solid: #f9f9fb;
+  /* 顶栏/底栏。手机状态栏的 theme-color 也读它 */
+  --nagaya-bar: #f9f9fb;
   --nagaya-fill: rgba(22, 24, 29, 0.05);    /* 输入框底、药丸、chip */
   --nagaya-fill-2: rgba(22, 24, 29, 0.09);  /* 同上，需要再重一档时 */
+  --nagaya-seg-thumb: var(--nagaya-surface); /* 分段控件里选中那块，得比浅槽亮 */
   --nagaya-line: rgba(22, 24, 29, 0.1);     /* 行分隔线 */
   --nagaya-line-2: rgba(22, 24, 29, 0.18);  /* 输入下划线、描边 */
   --nagaya-press: rgba(22, 24, 29, 0.06);   /* :active 按压底 */
@@ -44,7 +45,7 @@
   /* ---------------------------------------------------------- 语义色
      这几个都是**在卡片底上**算过的；别直接拿 Quasar 的 negative/positive，
      那两个是给色块当底色用的，当文字色时偏亮（下面有接管 text-positive 那几条） */
-  /* 主题色：每个人自己挑（设置 → 个人），src/themeColor.ts 把挑中的那一档
+  /* 主题色：每个人自己挑（设置 → 我），src/themeColor.ts 把挑中的那一档
      写到 html 的行内样式上。这里是默认那一档（藏青，和 App 图标同色）。
      对比度按色板逐档算过，见 test/theme-colors.spec.ts */
   --nagaya-theme: #3d4785;
@@ -74,7 +75,7 @@
 
   /* ---------------------------------------------------------- 字号
      七级够用。**金额一律 tabular-nums**，否则同一列的数字左右跳 */
-  --nagaya-fs-figure: 28px;   /* 「你要给 X」那个数、账单合计 */
+  --nagaya-fs-figure: 34px;   /* 账单头卡上「你要给 X」那个数。一屏只有一个 */
   --nagaya-fs-figure-s: 20px; /* 转账方案里的单笔金额 */
   --nagaya-fs-title: 17px;    /* 分区标题、页标题 */
   --nagaya-fs-body: 15px;     /* 行主文字、名字、行内金额 */
@@ -89,7 +90,7 @@
 }
 
 /*
-  **深色。** 默认跟系统走，每个人可以在「设置 → 个人」里钉成浅色或深色
+  **深色。** 默认跟系统走，每个人可以在「设置 → 我」里钉成浅色或深色
   （跟着账号走，本机只留一份缓存给首帧用，见 src/prefs.ts）。html 上挂 .dark 就切过来 ——
   那个类在 index.html 里首帧之前就挂好了，不会先白一下再黑。
 
@@ -109,10 +110,10 @@ html.dark {
   --nagaya-bg: #0b0c0e;
   --nagaya-surface: #1a1b1e;
   --nagaya-surface-2: #26272b;
-  --nagaya-bar: rgba(24, 25, 28, 0.92);
-  --nagaya-bar-solid: #18191c;
+  --nagaya-bar: #18191c;
   --nagaya-fill: rgba(255, 255, 255, 0.07);
   --nagaya-fill-2: rgba(255, 255, 255, 0.12);
+  --nagaya-seg-thumb: #5d5f66;     /* 白字压在上面 5.7:1 */
   --nagaya-line: rgba(255, 255, 255, 0.09);
   --nagaya-line-2: rgba(255, 255, 255, 0.2);
   --nagaya-press: rgba(255, 255, 255, 0.08);

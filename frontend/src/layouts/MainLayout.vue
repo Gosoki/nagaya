@@ -18,22 +18,23 @@
            「确认已完成」，这边一无所知，照着旧数字转钱，转错了才发现。
            一条细带子，不挡内容，但一眼看得见 -->
       <!-- 离家模式：只在**本人**屏幕上挂一条。功能照常用，只是说清楚「新记的伙食默认不算你」 -->
-      <div v-if="auth.me?.away" class="away-bar row items-center no-wrap">
+      <div v-if="auth.me?.away" class="top-bar away-bar row items-center no-wrap">
         <q-icon name="luggage" size="16px" class="q-mr-xs" />
         <div class="col ellipsis">
           {{ awayCategory ? t('common.awayBar', { category: awayCategory }) : t('common.awayBarNoCategory') }}
         </div>
       </div>
-      <div v-if="stale" class="stale-bar row items-center no-wrap">
-        <q-icon name="cloud_off" size="16px" class="q-mr-xs" />
-        <div class="col ellipsis">{{ t('common.staleData') }}</div>
-        <button class="stale-retry" type="button" @click="refetch">{{ t('common.retry') }}</button>
+      <div v-if="stale" class="top-bar row items-center no-wrap">
+        <q-icon :name="online ? 'sync_problem' : 'cloud_off'" size="16px" class="q-mr-xs" />
+        <div class="col ellipsis">{{ online ? t('common.staleData') : t('common.offline') }}</div>
+        <button class="top-bar-btn" type="button" @click="refetch">{{ t('common.retry') }}</button>
       </div>
-      <!-- 三个分区顶上那一条**都由布局在这儿画**，页面自己不往顶栏里塞东西 ——
+      <!-- 四个分区顶上那一条**都由布局在这儿画**，页面自己不往顶栏里塞东西 ——
            原来记一笔那条是页面 Teleport 进来的，顶栏要等页面挂载那一拍才长高 -->
       <AddTabs v-if="route.name === 'add'" />
       <BillTabs v-if="onBillTabs" />
-      <EntriesTabs v-if="route.name === 'entries'" />
+      <EntriesSearch v-if="route.name === 'entries'" />
+      <div v-if="route.name === 'settings'" class="page-title">{{ t('nav.settings') }}</div>
     </q-header>
 
     <!-- **底栏排在页面容器前面。** 各页的固定操作条是 Teleport 到底栏里那个
@@ -51,9 +52,12 @@
       <div class="footer-slot" />
       <!-- 不用 q-route-tab：它的高亮跟着 vue-router 的 matched 链走，而编辑页、
            固定费那一屏这些路由不是分区的子路由，站在上面底栏一个 Tab 都不亮
-           （账单曾经分三个平级路由时就踩过）。这里改成「路由 → 所属分区」自己算，点击自己导航 -->
+           （账单曾经分三个平级路由时就踩过）。这里改成「路由 → 所属分区」自己算，点击自己导航。
+           那个空的 update 不能去：没有人接的话 QTabs 点一下就自己换高亮 ——
+           「改动还没保存」选了「继续改」，人没走成，亮的却是没去成的那一格 -->
       <q-tabs
         :model-value="navSection"
+        @update:model-value="() => {}"
         dense
         no-caps
         indicator-color="transparent"
@@ -63,16 +67,16 @@
         <q-tab name="add" icon="add_circle" :label="t('nav.add')" @click="go('add')" />
         <q-tab name="bill" icon="receipt" :label="t('nav.bill')" @click="go('bill')" />
         <!-- 不能再用 receipt_long：和旁边「账单」的 receipt 长得几乎一样，
-             三格底栏里两格一个样，只能靠位置认；而这一格底下装的是
-             流水＋设置，跟「小票」也不是一回事 -->
-        <!-- 红点 ＝ 备份出问题了（meta.backupAlert）。备份的状态原来只在「更多 → 设置 → 备份」
+             底栏里两格一个样，只能靠位置认 -->
+        <q-tab name="entries" icon="format_list_bulleted" :label="t('nav.entries')" @click="go('entries')" />
+        <!-- 红点 ＝ 备份出问题了（meta.backupAlert）。备份的状态只在「设置 → 备份」
              那一块看得见，平时没人会去看 -->
         <q-tab
-          name="entries"
-          icon="format_list_bulleted"
-          :label="t('nav.entries')"
+          name="settings"
+          icon="settings"
+          :label="t('nav.settings')"
           :alert="meta.backupAlert ? 'negative' : false"
-          @click="go('entries')"
+          @click="go('settings')"
         />
       </q-tabs>
     </q-footer>
@@ -103,27 +107,32 @@
 </template>
 
 <script setup lang="ts">
+import { useQuasar } from 'quasar'
 import { useI18n } from 'vue-i18n'
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
+import { errorText } from 'src/api/client'
 import { applyAppearance } from 'src/appearance'
 import { syncPrefs } from 'src/prefs'
+import { warmPages } from 'src/router'
 import { useOnline } from 'src/composables/online'
 import AddTabs from 'src/components/AddTabs.vue'
 import BillTabs from 'src/components/BillTabs.vue'
 import LayoutProbe from 'src/components/LayoutProbe.vue'
-import EntriesTabs from 'src/components/EntriesTabs.vue'
+import EntriesSearch from 'src/components/EntriesSearch.vue'
 import DraftBanner from 'src/components/DraftBanner.vue'
 import { useAuth } from 'src/stores/auth'
 import { useBills } from 'src/stores/bills'
 import { useDrafts } from 'src/stores/drafts'
 import { useLedger } from 'src/stores/ledger'
+import { useMemos } from 'src/stores/memos'
 import { useMeta } from 'src/stores/meta'
 import { useNav } from 'src/stores/nav'
 
 const { t } = useI18n()
+const $q = useQuasar()
 const meta = useMeta()
 const auth = useAuth()
 /** 离家模式管的那一类叫什么（设置 away_category_id）。没设就是空串 */
@@ -134,6 +143,7 @@ const awayCategory = computed(() => {
 const bills = useBills()
 const ledger = useLedger()
 const drafts = useDrafts()
+const memos = useMemos()
 const nav = useNav()
 const route = useRoute()
 const router = useRouter()
@@ -148,10 +158,14 @@ const BILL_SECTION = ['bill', 'monthly']
 const navSection = computed(() => {
   const name = String(route.name ?? '')
   if (BILL_SECTION.includes(name)) return 'bill'
-  return name === 'entries' ? 'entries' : 'add'
+  // 改一笔账：从账单点进来的还亮着账单，其余算流水。从哪儿来问浏览器历史
+  // （vue-router 把上一页的地址记在里头），刷新一下也还认得
+  if (name === 'entry-edit') return cameFromBill() ? 'bill' : 'entries'
+  return name
 })
+const cameFromBill = () => /^\/(bill|monthly)\b/.test(String(router.options.history.state.back ?? ''))
 
-/** 点已经亮着的那一格：回到这一分区的首页（站在首页上就什么都不做） */
+/** 底栏：不在那一页就过去，已经在了就回顶 */
 function go(name: string) {
   // 账单那一节没有「首页路由」可回 —— 它两页共用一个地址。
   // 点底栏的账单＝回到最近那张，而不是停在上次翻开的某张旧账单上
@@ -160,7 +174,20 @@ function go(name: string) {
   // 不拨的话，人站在备忘上点这一格，路由没变、屏幕也没变（底栏成了死键），
   // 上次选的「转账」也会一直留着
   if (name === 'add') nav.goAddHome()
-  if (route.name !== name) void router.push({ name })
+  if (route.name !== name) {
+    void router.push({ name }).then((failure) => {
+      // 从那一笔的编辑页点底栏「流水」＝看全部流水；按返回才是回到刚才搜的那几笔（router 的 afterEach）。
+      // 走成了才清：半路选了「继续改」的，搜索词还得留着
+      if (name === 'entries' && !failure) ledger.search = ''
+    })
+  }
+  // 流水带着筛选、搜着东西时，再点一下是回到「全部流水」
+  else if (name === 'entries' && (ledger.search || Object.keys(route.query).length)) {
+    ledger.search = ''
+    void router.replace({ name })
+    window.scrollTo({ top: 0 })
+  }
+  else window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 /** 布局诊断条开着没有（设置页版本号连点 5 下切换，存在本机） */
@@ -177,13 +204,24 @@ const onBillTabs = computed(() => route.name === 'bill')
 
 const bootFailed = ref(false)
 
+/**
+ * 趁有网、趁空闲，把还没打开过的几页先取回来（怎么取见 router 的 warmPages）。
+ *
+ * 页面是点到才取的，断网时点一页没打开过的就打不开（局域网 http 部署没有 SW 兜底）。
+ * 等账本取到了才开始 —— 那说明服务器够得着，首屏也已经画完了
+ */
+function prefetchPages() {
+  const idle = window.requestIdleCallback ?? ((run: () => void) => setTimeout(run, 1500))     // iOS 没有前者
+  idle(() => void warmPages())
+}
+
 async function boot() {
   bootFailed.value = false
   // 本机记着上次的身份和成员/分类/设置：**先照着它把界面画出来**，网络请求在后台一起发。
   // 原来要等 /auth/me 回来、再等成员三件回来才画 —— 两个来回的白转圈；服务器够不着
   // （手机流量下连家里的局域网地址）时一直转到系统放弃连接
   if (auth.useCached() && meta.useCached()) {
-    void Promise.allSettled([auth.restore(), meta.load(), ledger.refresh(), syncPrefs(true), meta.loadBackupAlert()])
+    void Promise.allSettled([auth.restore(), meta.load(), ledger.refresh().then(prefetchPages), syncPrefs(true), meta.loadBackupAlert()])
     return
   }
   try {
@@ -199,15 +237,45 @@ async function boot() {
   // 账本刷新失败**不该挡住界面**：离线时照样要能把这一笔填完存成草稿
   try {
     await ledger.refresh()
+    prefetchPages()
   } catch {
     /* 离线。草稿那条路不依赖它 */
   }
 }
 
+/**
+ * 备忘被别人删了、我写在上面的字没处存：原文交还给人，要的话另加一条。
+ * 放在这儿：补存多半是网回来时在别的页上做的，备忘那一屏不在
+ */
+watch(() => memos.lost, (list) => {
+  if (!list.length) return
+  memos.lost = []
+  for (const m of list) {
+    $q.notify({
+      type: 'warning', timeout: 0, message: t('memo.lost', { name: m.name, text: m.text }),
+      actions: [
+        {
+          label: t('memo.readd'), color: 'dark',
+          handler: () => void memos.create(m.title, m.body).then(() => {
+            $q.notify({ type: 'positive', message: t('entry.saved'), timeout: 2000 })
+          }, (e: unknown) => {
+            memos.lost = [...memos.lost, m]                  // 没加上：字还在，再摆一次
+            $q.notify({ type: 'negative', message: t('memo.failed', { reason: errorText(e) }), timeout: 5000 })
+          }),
+        },
+        { icon: 'close', color: 'dark', round: true },
+      ],
+    })
+  }
+}, { immediate: true })
+
 const online = useOnline()
-/** 屏幕上的数字靠不靠得住：断网，或者最近一次取数失败了 */
-const stale = computed(() => !online.value || Boolean(bills.lastError))
+/** 屏幕上的数字靠不靠得住：断网，或者这一屏的数最近一次没取到 */
+const stale = computed(
+  () => !online.value || Boolean(route.name === 'entries' ? ledger.lastError : bills.lastError),
+)
 function refetch() {
+  lastSync = Date.now()
   // 重取**屏幕上正在显示的那一张**：翻着旧账单时原来刷的是最新那张 ——
   // 细带消失了，屏幕上那张却还是断网前的数
   if (bills.tab === 'draft') bills.reload('draft').catch(() => {})
@@ -215,9 +283,15 @@ function refetch() {
     bills.reload(`st:${bills.detail}`).catch(() => {})
     bills.reload('current').catch(() => {})
   } else bills.reload('current').catch(() => {})
+  if (bills.monthly.draft) bills.loadMonthly('draft').catch(() => {})
   void meta.load().catch(() => {})
-  void ledger.refresh().catch(() => {})
+  void ledger.refresh().then(prefetchPages).catch(() => {})
+  void memos.retry()
 }
+// 网回来了就自己重取，不用人去点「重试」
+watch(online, (now, before) => {
+  if (now && !before) refetch()
+})
 
 /** 底栏。只给 remeasure() 做冷启动那一下的重排用（操作条画在底栏里之后，它的高度已经没人读了） */
 const footEl = ref<{ $el: HTMLElement } | null>(null)
@@ -225,8 +299,8 @@ const headEl = ref<{ $el: HTMLElement } | null>(null)
 let headWatch: ResizeObserver | null = null
 
 /**
- * 顶栏的真实高度（含刘海安全区）。它随页面变：记一笔那屏只有安全区，
- * 账单/更多那两屏还要加一条页签。
+ * 顶栏的真实高度（含刘海安全区）。它随页面变：编辑页只有安全区，
+ * 四个分区各有一条 52 高的，断网、有草稿时再加细带。
  *
  * **拿来挡键盘。** iOS 弹键盘时会把聚焦的输入框滚进可视区，而它默认会一直
  * 滚到页面最顶 —— 也就是钻到这条固定顶栏底下，金额那个大数字被切掉一截。
@@ -411,6 +485,7 @@ function onVisible() {
   // 一直要到整页刷新才看得到
   void ledger.refresh().catch(() => {})
   bills.refreshViews()
+  void memos.sync()
   // 备份是挂在后台那几天里停的：切回来顺手再问一次，红点该亮就亮、修好了就灭
   void meta.loadBackupAlert()
 }
@@ -444,31 +519,32 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', onVisible
   /* 「加一条 / 加一项」那种收尾行的高度。备忘和固定费设置两处共用 */
   --nagaya-add-row-h: 50px;
 }
-/* 离线细带。颜色用 warning 一路：这不是错误，是「你看到的可能不是最新的」 */
-.away-bar {
-  min-height: 32px;
-  padding: 4px 12px;
-  background: var(--nagaya-accent-bg);
-  color: var(--nagaya-accent);
-  font-size: 12px;
-}
-.stale-bar {
-  min-height: 32px;
-  padding: 4px 12px;
+/* 顶上的细带：离线 / 没取到新数、有草稿没交、离家中。都是一行。
+   颜色用 warning 一路：这不是错误，是「你看到的可能不是最新的」；离家那条只是告知，用主题色 */
+.top-bar {
+  min-height: 36px;
+  padding: 0 8px 0 16px;
   background: var(--nagaya-warn-bg);
   color: var(--nagaya-warn);
-  font-size: 12px;
+  font-size: var(--nagaya-fs-label);
 }
-.stale-retry {
+.top-bar.away-bar {
+  background: var(--nagaya-accent-bg);
+  color: var(--nagaya-accent);
+}
+/* 细带上点得动的字：看着 36 高，手指点得到的是 44 */
+.top-bar-btn {
+  position: relative;
+  min-height: 36px;
+  padding: 0 8px;
   border: none;
-  background: transparent;
-  color: var(--nagaya-warn);
-  font-size: var(--nagaya-fs-meta);
+  background: none;
+  color: inherit;
+  font: inherit;
   font-weight: 600;
-  text-decoration: underline;
-  padding: 6px 4px;
   cursor: pointer;
 }
+.top-bar-btn::after { content: ''; position: absolute; inset: -4px 0; }
 /* 每一块的标题条。未出账和已出账两页、四个块共用这一份，免得又各写各的。
    高度写死 44：只有「本期固定费」那条右边带着 16px 的合计，撑出 44 高，
    别的标题条只有 14px 的字、自然高度 41 —— 不钉死的话同一页上四条不齐 */
@@ -476,6 +552,15 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', onVisible
   min-height: 44px;
   padding-top: 16px;
   padding-bottom: 4px;
+}
+
+/* 设置那屏顶上只有个标题，和另外三屏的页签条一样高 */
+.page-title {
+  height: var(--nagaya-head-h);
+  line-height: var(--nagaya-head-h);
+  text-align: center;
+  font-size: var(--nagaya-fs-title);
+  font-weight: 600;
 }
 
 /* 二级页面的返回条。原来三个页面各写各的，最矮的只有 42px，挤在一起显得小气 */

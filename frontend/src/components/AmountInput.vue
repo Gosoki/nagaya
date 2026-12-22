@@ -5,8 +5,8 @@
        formatYen 一直是这么写的，只有这个最常用的输入框自己拼了个前缀「￥」。
        录数字时看到的记法和录完之后在账单、流水里看到的不一样，第一反应是
        「我是不是填错框了」 -->
-  <div class="amount-wrap" :class="{ suffix: symbolAfter }" :style="{ color: props.color }" @click="focus">
-    <span v-if="!symbolAfter" class="sym">{{ symbol }}</span>
+  <div class="amount-wrap" :class="{ suffix: symbolAfter }" :style="{ color: props.color }" @click.self="focus">
+    <span v-if="!symbolAfter" class="sym" @click="focus">{{ symbol }}</span>
     <!-- 替身：和输入框同一套字形，专门用来量「这串数字到底多宽」。
          看不见、不占位、不接事件 -->
     <span ref="ghost" class="ghost amount" aria-hidden="true">{{ display || '0' }}</span>
@@ -20,11 +20,15 @@
       :placeholder="'0'"
       :style="{ width: width }"
       :value="display"
+      v-bind="$attrs"
       @input="onInput"
       @compositionend="onInput"
-      @focus="onFocus"
+      @focus="el?.select()"
+      @blur="typed = ''"
+      @pointerdown="onDown"
+      @click="onClick"
     />
-    <span v-if="symbolAfter" class="sym">{{ symbol }}</span>
+    <span v-if="symbolAfter" class="sym" @click="focus">{{ symbol }}</span>
   </div>
 </template>
 
@@ -32,7 +36,10 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import { yenOf } from 'src/digits'
+import { regroupInput, shownYen } from 'src/digits'
+
+// 外面挂的 autofocus、回车监听都是给输入框的，不是给这层壳的
+defineOptions({ inheritAttrs: false })
 
 const props = defineProps<{ modelValue: number; color?: string }>()
 const emit = defineEmits<{ 'update:modelValue': [number] }>()
@@ -44,7 +51,9 @@ const el = ref<HTMLInputElement | null>(null)
 // 日文里日元是后缀，中文是前缀 —— 和全站的 formatYen 对齐
 const symbolAfter = computed(() => locale.value === 'ja')
 const symbol = computed(() => t('common.currency'))
-const display = computed(() => (props.modelValue ? props.modelValue.toLocaleString('en-US') : ''))
+/** 正打着的原文：删掉首位后留着的「000」只在这儿有。离开这一格就丢掉，按数值写回标准样子 */
+const typed = ref('')
+const display = computed(() => shownYen(props.modelValue, typed.value))
 
 /**
  * 输入框按内容宽度伸缩，这样 ¥ 始终贴着数字，而不是被甩到屏幕最左边。
@@ -73,15 +82,50 @@ function onInput(e: Event) {
   // 输入法还在拼字（日文键盘）时别去改框里的值 —— 改了会把拼到一半的字打断，
   // 等 compositionend 再算一次
   if ((e as InputEvent).isComposing) return
-  const n = yenOf((e.target as HTMLInputElement).value)   // 上限挡一下手滑，见 MAX_YEN
-  emit('update:modelValue', n)
-  void nextTick(() => {
-    if (el.value) el.value.value = n ? n.toLocaleString('en-US') : ''
-  })
+  const next = regroupInput(e, display.value)
+  typed.value = next.text
+  emit('update:modelValue', next.value)
 }
 
-function onFocus() {
-  el.value?.select()
+/**
+ * 点进来＝全选，接着打就是重打；**已经在框里再点一下＝把光标放到点的那一位**。
+ *
+ * 后半句得自己量：iOS 点一下只肯把光标放到「词」的头尾，而一整串金额就是一个词 ——
+ * 想把 4,476 改成 4,576，怎么点都落在末尾。替身和输入框同一套字形，拿它量每一位的边。
+ * 拖出来的一段选区、双击，都是人另有打算，不动
+ */
+let wasIn = false
+function onDown() {
+  wasIn = document.activeElement === el.value
+}
+
+/** 晚一拍再动手：WebKit 派完 click 才收尾这一下点击，当场设的选区会被它自己的光标盖掉 */
+function onClick(e: MouseEvent) {
+  setTimeout(() => settleCaret(e))
+}
+
+function settleCaret(e: MouseEvent) {
+  const box = el.value
+  const text = ghost.value?.firstChild
+  if (!box || !text) return
+  if (!wasIn) {
+    box.select()                // focus 时那次全选，同样是被它收掉的
+    return
+  }
+  const len = box.value.length
+  const picked = (box.selectionEnd ?? 0) - (box.selectionStart ?? 0)
+  if (!len || e.detail > 1 || (picked > 0 && picked < len)) return
+  const x = e.clientX - box.getBoundingClientRect().left
+  const range = document.createRange()
+  range.setStart(text, 0)
+  let at = 0
+  let near = Infinity
+  for (let i = 0; i <= len; i++) {
+    range.setEnd(text, i)
+    const off = Math.abs((i ? range.getBoundingClientRect().width : 0) - x)
+    if (off < near) [near, at] = [off, i]
+  }
+  box.setSelectionRange(at, at)
 }
 
 function focus() {
@@ -98,7 +142,7 @@ defineExpose({ focus })
   align-items: baseline;
   justify-content: center;
   gap: 6px;
-  padding: 12px 12px 6px;
+  padding: 8px 12px 6px;
   cursor: text;
 }
 .sym {

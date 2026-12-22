@@ -31,7 +31,7 @@ describe('报错文案', () => {
 
   it('设置项的键名要说人话，不许把 backup_keep 摆到界面上', () => {
     const e = new ApiError('setting_out_of_range', 'x', { key: 'backup_keep', min: 1, max: 30 })
-    expect(e.text).toContain('备份留几份')
+    expect(e.text).toContain('备份留几天')
     expect(e.text).not.toContain('backup_keep')
   })
 

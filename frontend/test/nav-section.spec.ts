@@ -3,7 +3,7 @@
  *
  * 原来账单三页各有各的路由，页签用 q-route-tab，高亮跟着 vue-router 的
  * matched 链走；而 /bill/current 和 /bill/past 是跟 /bill **平级**的路由
- * （不是子路由），站在那两页上底栏三格一个都不亮。
+ * （不是子路由），站在那两页上底栏一个都不亮。
  * 现在页签只是状态、全站共用 /bill 一个地址，风险变成「新加了一条账单路由
  * 却忘了登记」—— 症状一模一样，所以这里盯着它。
  */
@@ -54,5 +54,12 @@ describe('底栏高亮覆盖到整个分区', () => {
   it('登记的都是真实存在的路由，别留下改名后的死名字', () => {
     const names = new Set(routes.map((r) => r.name))
     for (const name of billSection) expect(names).toContain(name)
+  })
+
+  it('底栏每一格都有同名的路由：格子的高亮就是按路由名认的', () => {
+    const tabs = [...layoutSrc.matchAll(/<q-tab\s+name="(\w+)"/g)].map((m) => m[1]!)
+    expect(tabs).toEqual(['add', 'bill', 'entries', 'settings'])
+    const names = new Set(routes.map((r) => r.name))
+    for (const name of tabs) expect(names).toContain(name)
   })
 })
