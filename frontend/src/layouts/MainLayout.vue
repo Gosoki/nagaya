@@ -82,7 +82,7 @@
     </q-footer>
     <!-- 布局诊断条：设置页版本号连点 5 下才会出现，平时不渲染 -->
     <LayoutProbe v-if="debugLayout" />
-    <!-- 左右滑切底栏四格。只管内容这一块：顶栏的页签、底栏的按钮和小算盘上划不算 -->
+    <!-- 左右滑切底栏四格。只管内容这一块：顶栏的页签、底栏的按钮上划不算 -->
     <q-page-container
       @touchstart.passive="swipe.start"
       @touchend.passive="swipe.end"

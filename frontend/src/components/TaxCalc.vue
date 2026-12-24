@@ -1,11 +1,11 @@
 <!--
-  消费税小算盘：税前单价 × 个数 × 税率 ＝ 税后多少。画在底栏里，「记入账」正上方。
+  消费税小算盘：税前单价 × 个数 × 税率 ＝ 税后多少。自己一张卡片，在记一笔最底下、「记入账」那条的上面。
 
   **只算给人看**：不进金额、不进账、哪儿也不存。所以长得安静 —— 比上面的表单轻一档，
   不拿类型色，也没有「填进去」按钮；要用那个数，点一下就复制走。
 -->
 <template>
-  <div class="tax row items-center" :class="{ long: formatYen(result).length >= 8 }" role="group" :aria-label="t('tax.title')">
+  <div class="card tax row items-center" :class="{ long: formatYen(result).length >= 8 }" role="group" :aria-label="t('tax.title')">
     <div class="box price row items-center no-wrap" :style="{ '--digits': shown.length }">
       <input
         ref="el"
@@ -125,10 +125,10 @@ async function copy() {
 
 <style scoped>
 .tax {
-  margin-bottom: 6px;
+  padding: 4px 10px;
   color: var(--nagaya-ink-2);
 }
-.op { flex: 0 0 auto; width: 16px; text-align: center; }
+.op { flex: 0 0 auto; width: 13px; text-align: center; }
 .box {
   min-width: 0;
   height: 38px;
@@ -204,7 +204,6 @@ button.rate:active span { background: var(--nagaya-fill-2); }
 @media (max-width: 359px) {
   .clear { display: none; }
   .box.price { flex-basis: calc(var(--digits) * 9.5px + 10px); }
-  .op { width: 13px; }
 }
 .out:active { background: var(--nagaya-press); }
 .out:disabled { color: var(--nagaya-ink-4); font-weight: 400; cursor: default; }

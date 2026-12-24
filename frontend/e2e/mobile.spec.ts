@@ -1909,11 +1909,16 @@ test('消费税小算盘：只算不记，点税率换第二档', async ({ page 
   await expect(qty).toHaveValue('1')
   await expect(tax.locator('.out')).toHaveText('—')
 
-  // 固定在「记入账」正上方，不用滚到底
-  const calc = (await tax.boundingBox())!
-  const save = (await page.getByRole('button', { name: '记入账' }).boundingBox())!
-  expect(calc.y + calc.height).toBeLessThanOrEqual(save.y)
-  expect(save.y - calc.y - calc.height, '中间不隔别的').toBeLessThan(16)
+  // 自己一块，不和按钮挤在一条里；一屏放得下时垫在最底下，紧挨着按钮条
+  await expect(page.locator('.q-footer .tax')).toHaveCount(0)
+  await page.setViewportSize({ width: 390, height: 844 })
+  const gap = async () => {
+    const calc = (await tax.boundingBox())!
+    return (await page.locator('.q-footer').boundingBox())!.y - calc.y - calc.height
+  }
+  await expect.poll(gap).toBeLessThanOrEqual(13)
+  expect(await gap()).toBeGreaterThan(8)
+  await page.setViewportSize({ width: 375, height: 667 })
 
   await expect(page.locator('input.amount'), '不许碰金额框').toHaveValue('1,000')
   expect(await newest(), '算一下不是记一笔').toBe(before)

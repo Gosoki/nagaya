@@ -169,6 +169,9 @@
     </div>
 
     <EntryHistory v-if="editingId !== null" :entry-id="editingId" />
+    <!-- 小算盘自己一块，垫在最底下、按钮条的上面：内容不满一屏时把它推下去，拇指够得着 -->
+    <q-space />
+    <TaxCalc />
 
     <!--
       金额没填就按了「记入账」—— 别让它变成一次没反应的点击。
@@ -222,7 +225,6 @@
          也不用再和它叠 1px 防发丝缝 -->
     <Teleport defer to=".footer-slot">
     <div v-show="!showMemo" class="actions" :inert="patching">
-      <TaxCalc />
       <div v-if="kind !== 'settlement' && splitDiff !== 0 && amount > 0" class="diff-line text-negative">
         {{ t('split.notBalanced', { n: formatYen(Math.abs(splitDiff)) }) }}
       </div>
@@ -1353,6 +1355,9 @@ onBeforeUnmount(() => {
   font-size: 12px;
   line-height: 1.5;
 }
+/* 撑满一屏，最底下那块才推得到底（见 q-space） */
+.page, .form-pane { display: flex; flex-direction: column; }
+.form-pane { flex: 1 0 auto; }
 /* 下边距一份都不用留：操作条已经画在底栏里，而 Quasar 会把底栏的总高
    （导航 + 操作条）算进 q-page-container 的 padding-bottom */
 .label { font-size: 14px; }
