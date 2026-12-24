@@ -8,10 +8,7 @@
   进来之后立刻把地址收回 /bill，免得地址栏和屏幕上说的不是一回事。
 -->
 <template>
-  <!-- 横滑翻页**不走捕获阶段**：原来带着 .capture，最外层先把手势抢走，
-       固定费展开区里的比例轮子（点亮之后左右拨）一拨就翻到了「已出账」。
-       现在点亮的轮子在自己身上把 touchstart 截下（SplitEditor），别处照样能翻 -->
-  <q-page v-touch-swipe.mouse.horizontal="onSwipe" class="page">
+  <q-page class="page">
     <BillView :view-key="shown" />
   </q-page>
 </template>
@@ -21,13 +18,11 @@ import { computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import BillView from 'src/components/BillView.vue'
-import { useBillSwipe } from 'src/composables/billSwipe'
 import { type BillKey, useBills } from 'src/stores/bills'
 
 const route = useRoute()
 const router = useRouter()
 const bills = useBills()
-const onSwipe = useBillSwipe()
 
 /** 该显示哪一张账单。「已出账」默认最近那张，翻过就看翻到的那张 */
 const shown = computed<BillKey>(() => {

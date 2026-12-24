@@ -1886,18 +1886,126 @@ test('消费税小算盘：只算不记，点税率换第二档', async ({ page 
 
   const tax = page.locator('.tax')
   await expect(tax.locator('.out')).toHaveText('—')
-  await tax.getByLabel('消费税', { exact: true }).fill('398')
-  await expect(tax.locator('.rate')).toHaveText('× 108%')
+  await tax.getByLabel('税前单价').fill('398')
+  await expect(tax.locator('.rate')).toHaveText('108%')
   await expect(tax.locator('.out'), '398 × 1.08 = 429.84，零头舍去').toHaveText('¥429')
   await tax.locator('.rate').click()
-  await expect(tax.locator('.rate')).toHaveText('× 110%')
+  await expect(tax.locator('.rate')).toHaveText('110%')
   await expect(tax.locator('.out'), '398 × 1.1 = 437.8').toHaveText('¥437')
   await tax.locator('.rate').click()
   await expect(tax.locator('.out')).toHaveText('¥429')
 
+  // 个数：总价再加税，零头只舍一次；删空了按 1 算，清空连个数一起回到 1
+  const qty = tax.getByLabel('个数', { exact: true })
+  await qty.fill('3')
+  await expect(tax.locator('.out'), '398 × 3 × 1.08 = 1,289.52').toHaveText('¥1,289')
+  await qty.fill('')
+  await expect(tax.locator('.out')).toHaveText('¥429')
+  await qty.blur()
+  await expect(qty).toHaveValue('1')
+  await qty.fill('１２')
+  await expect(qty, '全角数字也认').toHaveValue('12')
+  await tax.getByRole('button', { name: '清空' }).click()
+  await expect(qty).toHaveValue('1')
+  await expect(tax.locator('.out')).toHaveText('—')
+
+  // 固定在「记入账」正上方，不用滚到底
+  const calc = (await tax.boundingBox())!
+  const save = (await page.getByRole('button', { name: '记入账' }).boundingBox())!
+  expect(calc.y + calc.height).toBeLessThanOrEqual(save.y)
+  expect(save.y - calc.y - calc.height, '中间不隔别的').toBeLessThan(16)
+
   await expect(page.locator('input.amount'), '不许碰金额框').toHaveValue('1,000')
   expect(await newest(), '算一下不是记一笔').toBe(before)
   await expectNoHorizontalScroll(page)
+})
+
+/** 手指在这个元素中间划 dx、dy。桌面 WebKit 不让 new Touch，用带着同样字段的事件顶 */
+async function swipe(page: import('@playwright/test').Page, selector: string, dx: number, dy = 0) {
+  await page.locator(selector).first().evaluate((el, d) => {
+    const box = el.getBoundingClientRect()
+    const x = box.x + box.width / 2
+    const y = box.y + Math.min(box.height / 2, 200)
+    const fire = (type: string, px: number, py: number) => {
+      const touch = { identifier: 1, target: el, clientX: px, clientY: py }
+      const on = type === 'touchend' ? [] : [touch]
+      el.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), { touches: on, targetTouches: on, changedTouches: [touch] }))
+    }
+    fire('touchstart', x, y)
+    for (const k of [0.3, 0.7, 1]) fire('touchmove', x + d.dx * k, y + d.dy * k)
+    fire('touchend', x + d.dx, y + d.dy)
+  }, { dx, dy })
+}
+
+test('左右滑在底栏四格之间切；账单两页只能点页签', async ({ page }) => {
+  await login(page)
+  const lit = (name: string) => expect(page.getByRole('tab', { name, exact: true })).toHaveClass(/q-tab--active/)
+  await page.locator('input.amount').fill('3600')
+  await swipe(page, '.fields', -120)
+  await lit('账单')
+  // 停在「未出账」，没被翻到「已出账」
+  await lit('未出账')
+  await swipe(page, '.bill-section', -30, 200)
+  await lit('账单')
+
+  await swipe(page, '.per-member', -120)
+  await lit('流水')
+  await expect(page.locator('.entry-row').first()).toBeVisible()
+  await swipe(page, '.entry-row', -120)
+  await lit('设置')
+  await swipe(page, '.fold', -120)
+  await lit('设置')                                         // 到头了，不绕回记一笔
+
+  await swipe(page, '.fold', 120)
+  await lit('流水')
+  await swipe(page, '.entry-row', 120)
+  await lit('账单')
+  await swipe(page, '.per-member', 120)
+  await lit('记一笔')
+  await expect(page.locator('input.amount'), '填到一半的还在').toHaveValue('3,600')
+
+  // 自己能左右拨的东西上，那一划是给它的 —— 还没点亮的比例轮子也算
+  const wheel = page.locator('.wheel').first()
+  await swipe(page, '.wheel', -80)
+  await lit('记一笔')
+  await wheel.click()
+  await expect(wheel).toHaveClass(/live/)
+  await swipe(page, '.wheel', -80)
+  await lit('记一笔')
+
+  // 打了字还没点「添加」：离开就没了，不许一划就走；字清掉就能划了
+  await page.getByRole('button', { name: '备忘', exact: true }).click()
+  const typing = page.locator('.add-row .new-name')
+  await typing.fill('E2E没点添加')
+  await typing.blur()
+  await swipe(page, '.q-page', -120)
+  await lit('记一笔')
+  await expect(typing).toHaveValue('E2E没点添加')
+  await typing.fill('')
+  await typing.blur()
+  await swipe(page, '.q-page', -120)
+  await lit('账单')
+
+  // 改一笔账的时候划不走
+  await page.getByRole('tab', { name: '流水' }).click()
+  await page.locator('.entry-row').filter({ hasNotText: '房租' }).first().click()
+  await expect(page.getByRole('button', { name: '返回' })).toBeVisible()
+  const at = page.url()
+  await swipe(page, '.q-page', -120)
+  await expect(page).toHaveURL(at)
+})
+
+test('账单各块的顺序：固定费 → 其他开销 → 每人 → 谁给谁', async ({ page }) => {
+  await login(page)
+  await page.getByRole('tab', { name: '账单' }).click()
+  const top = async (selector: string) => (await page.locator(selector).first().boundingBox())!.y
+  for (const tab of ['未出账', '已出账']) {
+    await page.getByRole('tab', { name: tab }).click()
+    await expect(page.locator('.plan')).toBeVisible()
+    const fixed = (await page.getByText('本期固定费').first().boundingBox())!.y
+    const ys = [await top('.head'), fixed, await top('.others'), await top('.per-member'), await top('.plan')]
+    expect(ys, tab).toEqual([...ys].sort((a, b) => a - b))
+  }
 })
 
 test('改旧账改到一半离开会问；没改过就直接走', async ({ page }) => {

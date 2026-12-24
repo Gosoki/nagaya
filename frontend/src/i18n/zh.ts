@@ -81,7 +81,7 @@ export default {
     rotateHint: '除不尽的 1 円按「逐笔轮转」归谁，存下去才定得下来',
   },
   tax: {
-    title: '消费税', placeholder: '税前价', clear: '清空税前价',
+    title: '消费税小算盘', price: '税前单价', qty: '个数', unit: '个', clear: '清空，个数回到 1',
     switch: '现在乘 {n}%，点一下换税率', copy: '税后 {amount}，点一下复制',
     copied: '已复制 {n}', copyFailed: '这个浏览器不让复制，长按数字选中吧',
   },

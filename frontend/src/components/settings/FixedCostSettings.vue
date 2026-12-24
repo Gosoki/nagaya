@@ -89,6 +89,7 @@
     <input
       v-model="newName"
       class="new-name col"
+      :data-typed="newName.trim() ? '' : undefined"
       type="text"
       maxlength="20"
       :placeholder="t('monthly.addPlaceholder')"

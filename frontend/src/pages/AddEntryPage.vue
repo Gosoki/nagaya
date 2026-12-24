@@ -168,7 +168,6 @@
       </div>
     </div>
 
-    <TaxCalc />
     <EntryHistory v-if="editingId !== null" :entry-id="editingId" />
 
     <!--
@@ -223,6 +222,7 @@
          也不用再和它叠 1px 防发丝缝 -->
     <Teleport defer to=".footer-slot">
     <div v-show="!showMemo" class="actions" :inert="patching">
+      <TaxCalc />
       <div v-if="kind !== 'settlement' && splitDiff !== 0 && amount > 0" class="diff-line text-negative">
         {{ t('split.notBalanced', { n: formatYen(Math.abs(splitDiff)) }) }}
       </div>

@@ -67,7 +67,7 @@
           {{ creds ? t('common.cancel') : t('profile.change') }}
         </button>
       </div>
-      <form v-if="creds" class="creds" @submit.prevent="saveCreds" @keydown.enter.stop>
+      <form v-if="creds" class="creds" :data-typed="oldPw || newPw || renamed ? '' : undefined" @submit.prevent="saveCreds" @keydown.enter.stop>
         <label class="set-row">
           <span class="col set-label">{{ t('profile.loginName') }}</span>
           <input

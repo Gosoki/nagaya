@@ -89,7 +89,7 @@
     <q-icon name="person_add" size="18px" class="q-mr-sm" />
     {{ t('members.add') }}
   </button>
-  <div v-else class="add-form">
+  <div v-else class="add-form" :data-typed="form.display_name || form.name || form.password ? '' : undefined">
     <label class="form-row row items-center no-wrap">
       <span class="col">{{ t('members.displayName') }}</span>
       <input v-model="form.display_name" class="set-input" type="text" maxlength="20" />

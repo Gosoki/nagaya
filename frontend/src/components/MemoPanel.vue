@@ -103,6 +103,7 @@
         <input
           v-model="newTitle"
           class="new-name col"
+          :data-typed="newTitle.trim() ? '' : undefined"
           type="text"
           maxlength="30"
           :placeholder="t('memo.namePlaceholder')"

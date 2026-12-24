@@ -81,7 +81,7 @@ export default {
     rotateHint: '割り切れない 1 円の負担者は「持ち回り」のため、保存後に確定します',
   },
   tax: {
-    title: '消費税', placeholder: '税抜', clear: '税抜価格を消す',
+    title: '消費税の計算', price: '税抜単価', qty: '個数', unit: '個', clear: '消して個数を 1 に戻す',
     switch: '現在 {n}%。押すと税率を切り替え', copy: '税込 {amount}。押すとコピー',
     copied: '{n} をコピーしました', copyFailed: 'コピーできませんでした。数字を長押しして選択してください',
   },

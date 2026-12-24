@@ -3,8 +3,8 @@
   两个页签是同一个地址上的状态切换，点页签不会改地址、也不会重建这个组件。
 
   这里只管取数、出账流程和底部操作条，每一块长什么样在 components/bill/ 下面。
-  两页的块顺序一样：头卡 → 待核对（草稿、有才出现）→ 固定费 → 谁给谁 → 每人 → 其他开销。
-  先「我该给谁多少」，再「怎么来的」。
+  两页的块顺序一样：头卡 → 待核对（草稿、有才出现）→ 固定费 → 其他开销 → 每人 → 谁给谁。
+  花了什么 → 每人怎么算 → 怎么转。我自己要给谁多少，头卡第一眼就有。
 
   账单只负责展示：余额是全局累计的，这里拆成「期初结转 + 本期发生 + 本期已收付」。
   所以「赊账」不需要任何额外机制 —— 少付的部分自然以「上期结转」出现在下一张账单上。
@@ -62,8 +62,6 @@
       <BillFixed v-else :bill="bill" :entries="fixedEntries" />
 
       <!-- 换一张单子就从头来：展开着的那一行是上一张的 -->
-      <BillPlan :bill="bill" :reload="load" />
-      <BillMembers :key="`m-${bill.statement_id}`" :bill="bill" />
       <BillSpending
         :key="`s-${bill.statement_id}`"
         :statement-id="bill.is_draft ? null : bill.statement_id"
@@ -73,6 +71,8 @@
         @edit="editEntry"
         @all="openAllEntries"
       />
+      <BillMembers :key="`m-${bill.statement_id}`" :bill="bill" />
+      <BillPlan :bill="bill" :reload="load" />
 
       <!-- 主操作固定在拇指区，和记一笔那屏一个规矩：这一页很长，
            「出账单」压在最底下的话每次都要先滚到底。

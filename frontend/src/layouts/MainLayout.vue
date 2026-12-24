@@ -82,7 +82,12 @@
     </q-footer>
     <!-- 布局诊断条：设置页版本号连点 5 下才会出现，平时不渲染 -->
     <LayoutProbe v-if="debugLayout" />
-    <q-page-container>
+    <!-- 左右滑切底栏四格。只管内容这一块：顶栏的页签、底栏的按钮和小算盘上划不算 -->
+    <q-page-container
+      @touchstart.passive="swipe.start"
+      @touchend.passive="swipe.end"
+      @touchcancel.passive="swipe.drop"
+    >
       <!-- 「记一笔」和「改一笔」是**同一个页面组件**两条路由：不给 key 的话，
            从编辑页点底栏「记一笔」，Vue 会复用那个实例 —— onMounted 不重跑，
            表单里还摆着刚才那笔旧账，按「记入账」就把它又记了一遍。
@@ -118,6 +123,7 @@ import { applyAppearance } from 'src/appearance'
 import { syncPrefs } from 'src/prefs'
 import { warmPages } from 'src/router'
 import { useOnline } from 'src/composables/online'
+import { usePageSwipe } from 'src/composables/pageSwipe'
 import AddTabs from 'src/components/AddTabs.vue'
 import BillTabs from 'src/components/BillTabs.vue'
 import LayoutProbe from 'src/components/LayoutProbe.vue'
@@ -189,6 +195,9 @@ function go(name: string) {
   }
   else window.scrollTo({ top: 0, behavior: 'smooth' })
 }
+
+/** 左右滑和点底栏走同一条路：落在哪、清掉什么都一样 */
+const swipe = usePageSwipe(() => String(route.name ?? ''), go)
 
 /** 布局诊断条开着没有（设置页版本号连点 5 下切换，存在本机） */
 const debugLayout = (() => {
