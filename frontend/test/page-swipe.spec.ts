@@ -15,9 +15,9 @@ describe('左右滑切底栏四格', () => {
     expect(['settings', 'entries', 'bill'].map((n) => swipe(n, 120))).toEqual(['entries', 'bill', 'add'])
   })
 
-  it('到头了就停，不绕回去', () => {
-    expect(swipe('settings', -120)).toBeNull()
-    expect(swipe('add', 120)).toBeNull()
+  it('首尾相接，一直划得下去', () => {
+    expect(swipe('settings', -120)).toBe('add')
+    expect(swipe('add', 120)).toBe('settings')
   })
 
   it('改一笔账、固定费那屏划不走', () => {

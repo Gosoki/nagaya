@@ -1958,8 +1958,12 @@ test('左右滑在底栏四格之间切；账单两页只能点页签', async ({
   await expect(page.locator('.entry-row').first()).toBeVisible()
   await swipe(page, '.entry-row', -120)
   await lit('设置')
+  // 首尾相接
   await swipe(page, '.fold', -120)
-  await lit('设置')                                         // 到头了，不绕回记一笔
+  await lit('记一笔')
+  await expect(page.locator('input.amount'), '绕一圈回来，填到一半的还在').toHaveValue('3,600')
+  await swipe(page, '.fields', 120)
+  await lit('设置')
 
   await swipe(page, '.fold', 120)
   await lit('流水')
